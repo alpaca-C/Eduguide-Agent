@@ -28,7 +28,7 @@ async function uploadFiles(fileList) {
   const formData = new FormData()
   for (const f of fileList) {
     const ext = f.name.split('.').pop().toLowerCase()
-    if (!['pdf', 'txt', 'md', 'docx'].includes(ext)) {
+    if (!['pdf', 'txt', 'md', 'docx', 'pptx'].includes(ext)) {
       app.toast(`${f.name} 格式不支持`, 'error')
       continue
     }
@@ -38,13 +38,18 @@ async function uploadFiles(fileList) {
 
   app.showLoading('上传中...')
   try {
-    const res = await fetch('/api/files/upload', { method: 'POST', body: formData })
+    const res = await fetch('/api/files/upload', {
+      method: 'POST',
+      credentials: 'include',
+      body: formData,
+    })
     if (!res.ok) {
       const err = await res.json().catch(() => ({}))
       throw new Error(err.detail || `上传失败 (HTTP ${res.status})`)
     }
     const data = await res.json()
-    docs.files = data.uploaded || []
+    // `uploaded` is only this batch; reload so earlier files stay visible.
+    await docs.loadFiles()
     app.toast(`已上传 ${data.total} 个文件`, 'success')
   } catch (e) {
     app.toast(`上传失败: ${e.message}`, 'error')
@@ -98,6 +103,7 @@ async function detectChapters() {
   try {
     const res = await fetch('/api/chapters/detect', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ filepaths: [targetFile] }),
       signal: controller.signal,
@@ -153,6 +159,7 @@ async function detectChapters() {
   if (cached?.chapters?.length) {
     fetch('/api/chapters/save', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ filename: targetFile, chapters: cached.chapters }),
     }).catch(() => { /* non-critical */ })
@@ -196,6 +203,7 @@ async function processDocuments() {
   try {
     const res = await fetch('/api/knowledge/process', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         filepaths: [docs.activeDoc],
@@ -210,7 +218,13 @@ async function processDocuments() {
     })
 
     if (finalData) {
-      docs.processedLabels[docs.activeDoc] = [...docs.selectedChapters]
+      // Merge, don't overwrite: a second import must not hide the chapters
+      // imported earlier. Then ask the backend for the authoritative list —
+      // it derives status from the chunks actually stored.
+      const doc = docs.activeDoc
+      const prev = docs.processedLabels[doc] || []
+      docs.processedLabels[doc] = [...new Set([...prev, ...docs.selectedChapters])]
+      await docs.loadProcessedLabels()
       app.toast(
         `处理完成！概念: ${finalData.stats.concepts}, 关系: ${finalData.stats.relations}`,
         'success',
@@ -235,10 +249,10 @@ async function processDocuments() {
         @dragleave="onDragLeave"
         @drop="onDrop"
       >
-        <input ref="fileInput" type="file" multiple accept=".pdf,.txt,.md,.docx" hidden @change="onFileChange" />
+        <input ref="fileInput" type="file" multiple accept=".pdf,.txt,.md,.docx,.pptx" hidden @change="onFileChange" />
         <span class="upload-icon">+</span>
         <span>点击或拖拽上传文件</span>
-        <span class="upload-hint">PDF / TXT / MD / DOCX</span>
+        <span class="upload-hint">PDF / TXT / MD / DOCX / PPTX</span>
       </label>
 
       <div class="doc-list">
@@ -269,19 +283,12 @@ async function processDocuments() {
           <h3>章节管理: {{ docs.activeDoc }}</h3>
           <div class="docs-chapters-actions">
             <button
-              class="btn-sm"
-              :disabled="docs.isDetecting"
-              @click="detectChapters"
-            >
-              {{ docs.isDetecting ? '检测中...' : docs.hasChapterCache ? '重新分析章节' : '检测章节' }}
-            </button>
-            <button
               class="btn-sm btn-danger"
               :disabled="docs.isDetecting"
               @click="detectChaptersWithClear"
               title="清除本书已索引数据后重新检测"
             >
-              🗑 清除并重检
+              {{ docs.isDetecting ? '检测中...' : docs.hasChapterCache ? '🗑 清除并重检' : '🗑 检测章节' }}
             </button>
             <button
               v-if="docs.isDetecting"

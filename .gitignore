@@ -1,4 +1,6 @@
-﻿.env
+.env
+.env.*
+!.env.example
 __pycache__/
 *.pyc
 .venv/
@@ -18,9 +20,9 @@ tesseract-bin/
 # Runtime data
 data/
 uploads/
-storage/*.db
-storage/*.db-wal
-storage/*.db-shm
+/storage/
+/tmp/
+/.tmp_*/
 
 # Frontend build (rebuilt in CI or before deploy)
 frontend/dist/
@@ -29,11 +31,37 @@ frontend/dist/
 .idea/
 .claude/
 .pytest_cache/
+.pytest_tmp*/
+
+# Frontend dependencies
+node_modules/
+
+# Coverage
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Local packaging / submission artifacts
+_submit_work/
+submission/
+/testing-assignment/
+/*.zip
+/*.docx
+/*.pdf
+/提交说明.md
+/Data.json
+/chunks.json
+/kg_audit.md
+*.bak
 
 # Logs & temp
 *.log
 uvicorn_out.txt
 test_page0.png
+.tmp_concurrency/
+.tmp_loadtest/
+.pytest_tmp/
 
 # Output
 output_report.md
@@ -43,3 +71,9 @@ output_report.md
 Agent 开发者模块 System Prompt.md
 RULE.md
 DEVLOG.md
+/CLAUDE.md
+/check_ci.py
+/RESUME_PROJECT.md
+/docs/*.tex
+/docs/*interview*.md
+/docs/backend-engineering-narrative.md

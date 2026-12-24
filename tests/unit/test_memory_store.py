@@ -186,6 +186,22 @@ class TestMemoryStoreSession:
         assert history[2]["content"] == "第二问"
         assert history[3]["content"] == "第二答"
 
+    def test_delete_last_message_by_role(self, store):
+        """delete_last_message should remove only the newest matching role."""
+        store.add_chat_message("s1", "user", "问1")
+        store.add_chat_message("s1", "assistant", "答1")
+        store.add_chat_message("s1", "user", "问2")
+
+        assert store.delete_last_message("s1", "user") is True
+        history = store.get_chat_history("s1")
+        assert [m["content"] for m in history] == ["问1", "答1"]
+
+        assert store.delete_last_message("s1") is True
+        assert [m["content"] for m in store.get_chat_history("s1")] == ["问1"]
+
+    def test_delete_last_message_empty_session(self, store):
+        assert store.delete_last_message("nope", "user") is False
+
     def test_get_chat_history_empty_session(self, store):
         """Chat history for a session with no messages should be empty."""
         store.save_session("s1", "空会话")

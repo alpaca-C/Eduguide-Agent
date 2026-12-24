@@ -67,7 +67,9 @@ class MemoryManager:
         history_context = ""
         if session_id:
             try:
-                chat_history = self.short_term.get_history(session_id)
+                chat_history = self.short_term.get_history(
+                    session_id, owner_id=user_id,
+                )
                 if chat_history:
                     logger.info(
                         "[MEMORY] loaded %d messages for session=%s",
@@ -91,7 +93,7 @@ class MemoryManager:
         available_docs: list[str] = []
         if self.semantic is not None:
             try:
-                available_docs = self.semantic.get_doc_names()
+                available_docs = self.semantic.get_doc_names(owner_id=user_id)
             except Exception as e:
                 logger.warning("Semantic doc listing failed: %s", e)
 

@@ -12,6 +12,18 @@ marked.setOptions({
 
 const SENTINEL = '\x00MATH'
 
+// Heuristic: does the content between two single dollars look like LaTeX?
+// Avoids turning "$5 and $10" into math while accepting "$x$", "$z=0$" and
+// "$|z|_* \ge 0$".
+function looksLikeInlineMath(formula) {
+  const s = formula.trim()
+  if (!s) return false
+  // Currency/price ranges such as "$5 - $10" have spaces and no LaTeX signal.
+  if (/\s/.test(s) && !/[\\^_{}=|+]/.test(s)) return false
+  // A letter, a norm bar, a backslash command, or a sub/superscript/relation.
+  return /[A-Za-z|\\^_{}=]/.test(s)
+}
+
 export function renderMarkdown(text) {
   if (!text) return ''
 
@@ -48,6 +60,22 @@ export function renderMarkdown(text) {
     text = text.substring(0, is) + id + text.substring(ie + 2)
     j = is + id.length
   }
+
+  // Inline math: $ ... $ (single dollar)
+  //
+  // Models frequently emit `$|z|_* \ge 0$` instead of `\(...\)`. If left to
+  // marked, underscores/asterisks are parsed as emphasis and the formula is
+  // mangled (`|z|*`, `z^\top` losing its backslash). Protect anything that
+  // looks like LaTeX, but leave prose like "$5 and $10" alone.
+  text = text.replace(
+    /(?<!\\)\$(?!\$)([^$\n]+?)(?<!\\)\$(?!\$)/g,
+    (match, formula) => {
+      if (!looksLikeInlineMath(formula)) return match
+      const id = `${SENTINEL}${idx++}${SENTINEL}`
+      mathBlocks.push({ id, formula, display: false })
+      return id
+    },
+  )
 
   // Phase 2: Markdown
   let html

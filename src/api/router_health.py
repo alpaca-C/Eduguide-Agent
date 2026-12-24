@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+
+from src.auth.dependencies import require_admin
+from src.auth.store import User
 
 router = APIRouter(tags=["health"])
 
@@ -13,8 +16,8 @@ async def health():
 
 
 @router.get("/api/monitoring/stats")
-async def monitoring_stats():
-    """Get aggregated QA request stats and processing stats."""
+async def monitoring_stats(_admin: User = Depends(require_admin)):
+    """Get aggregated QA request stats and processing stats (admin only)."""
     result = {"request": None, "processing": None}
     try:
         from src.monitoring.usage_store import get_recorder_store

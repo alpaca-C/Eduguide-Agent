@@ -61,6 +61,28 @@ class TestTokenStats:
         assert response.status_code == 200
 
 
+class TestMonitoringAuth:
+    """Token usage rows contain other users' prompts, so only admins may read."""
+
+    def test_non_admin_gets_403(self, client):
+        from src.auth.dependencies import get_current_user
+        from src.auth.store import User
+
+        client.app.dependency_overrides[get_current_user] = lambda: User(
+            id="bob", username="bob", role="user"
+        )
+        try:
+            assert client.get("/api/monitoring/tokens/stats").status_code == 403
+            assert client.get("/api/monitoring/tokens/recent").status_code == 403
+        finally:
+            client.app.dependency_overrides.clear()
+
+    def test_unauthenticated_gets_401(self, client, monkeypatch):
+        monkeypatch.setattr("src.auth.dependencies.auth_enabled", lambda: True)
+        assert client.get("/api/monitoring/tokens/stats").status_code == 401
+        assert client.get("/api/monitoring/tokens/recent").status_code == 401
+
+
 class TestTokenRecent:
     """Tests for GET /api/monitoring/tokens/recent."""
 

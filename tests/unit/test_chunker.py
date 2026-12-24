@@ -91,6 +91,47 @@ class TestDocumentChunker:
         chunk_ids = {c.chunk_id for c in chunks}
         assert len(chunk_ids) == len(chunks)
 
+    def test_long_first_sentence_is_never_dropped(self):
+        text = "甲" * 1000 + "。结论。"
+        chunks = chunk_document(Document("ocr.txt", text))
+        assert [c.text for c in chunks] == [text[:800], text[650:]]
+
+    @pytest.mark.parametrize("overlap", [0, 10, 150])
+    def test_long_paragraph_preserves_source_ranges(self, overlap):
+        text = "  第一节\n\n\n  测量值为3.14。" + "连续文字" * 90 + "\n第二行。\n\n尾段 "
+        chunks = chunk_document(Document("notes.txt", text), chunk_size=50, chunk_overlap=overlap)
+        covered = set()
+        for c in chunks:
+            start, end = c.metadata["char_start"], c.metadata["char_end"]
+            assert text[start:end] == c.text
+            assert 0 < len(c.text) <= 50
+            if overlap == 0:
+                assert covered.isdisjoint(range(start, end))
+            covered.update(range(start, end))
+        assert all(i in covered for i, ch in enumerate(text) if not ch.isspace())
+
+    def test_split_paragraph_uses_each_subchunks_page(self):
+        text = "甲" * 59 + "。" + "乙" * 59 + "。"
+        doc = Document("scan.pdf", text, metadata={"page_spans": [
+            {"start": 0, "end": 60, "page": 2, "image_path": "2.png"},
+            {"start": 60, "end": 120, "page": 3, "image_path": "3.png"},
+        ]})
+        chunks = chunk_document(doc, chunk_size=70, chunk_overlap=0)
+        assert [c.metadata["page_start"] for c in chunks] == [2, 3]
+        assert [c.metadata["page_end"] for c in chunks] == [2, 3]
+        assert [c.metadata["page_image_path"] for c in chunks] == ["2.png", "3.png"]
+
+    def test_invalid_size_cannot_loop(self):
+        with pytest.raises(ValueError, match="chunk_size"):
+            chunk_document(Document("test.txt", "abc"), chunk_size=0)
+
+    def test_only_overlap_cannot_form_a_chunk(self):
+        text = "甲乙丙丁。     戊己庚辛。壬癸"
+        chunks = chunk_document(Document("test.txt", text), chunk_size=10, chunk_overlap=6)
+        ends = [c.metadata["char_end"] for c in chunks]
+        assert ends == sorted(set(ends))
+        assert ends[-1] == len(text)
+
     def test_overlap_preserves_context(self):
         """Overlapping chunks should share some text at the boundary."""
         # Create text with clear boundaries — long enough to force multiple chunks
@@ -104,10 +145,8 @@ class TestDocumentChunker:
         doc = Document(filename="overlap.txt", content=content)
 
         chunks = chunk_document(doc, chunk_size=400, chunk_overlap=100)
-        if len(chunks) >= 2:
-            # The last portion of chunk 0 should appear at the start of chunk 1
-            tail = chunks[0].text[-50:]
-            assert tail in chunks[1].text or len(chunks[0].text) > 0
+        assert len(chunks) >= 2
+        assert chunks[1].text.startswith(chunks[0].text[-100:].lstrip())
 
 
 class TestTextChunk:
@@ -131,3 +170,90 @@ class TestTextChunk:
         assert chunk.chunk_index == 5
         assert chunk.chapter_title == "Ch 1"
         assert chunk.metadata == {"source": "test"}
+
+    def test_default_element_type(self):
+        """TextChunk defaults to element_type='text'."""
+        chunk = TextChunk(chunk_id="id", text="x", doc_filename="f", chunk_index=0)
+        assert chunk.element_type == "text"
+
+
+class TestElementChunking:
+    """Tests for chunking multi-modal elements (images, tables, formulas)."""
+
+    def test_image_element_becomes_chunk(self):
+        from src.documents.elements import ImageElement
+        doc = Document(
+            filename="book.pdf", content="some text",
+            elements=[ImageElement(
+                image_path="/tmp/fig1.png",
+                caption="图1-1 系统架构",
+                metadata={"page": 3},
+            )],
+        )
+        chunks = chunk_document(doc)
+        image_chunks = [c for c in chunks if c.element_type == "image"]
+        assert len(image_chunks) == 1
+        assert "图1-1 系统架构" in image_chunks[0].text
+        assert image_chunks[0].metadata["image_path"] == "/tmp/fig1.png"
+
+    def test_table_element_becomes_chunk(self):
+        from src.documents.elements import TableElement
+        doc = Document(
+            filename="book.pdf", content="some text",
+            elements=[TableElement(
+                markdown="| A | B |\n|---|---|\n| 1 | 2 |",
+                caption="表1 测试数据",
+            )],
+        )
+        chunks = chunk_document(doc)
+        table_chunks = [c for c in chunks if c.element_type == "table"]
+        assert len(table_chunks) == 1
+        assert "表1 测试数据" in table_chunks[0].text
+        assert "| A | B |" in table_chunks[0].text
+
+    def test_formula_element_becomes_chunk(self):
+        from src.documents.elements import FormulaElement
+        doc = Document(
+            filename="book.pdf", content="some text",
+            elements=[FormulaElement(latex=r"E=mc^2", display=False)],
+        )
+        chunks = chunk_document(doc)
+        fm_chunks = [c for c in chunks if c.element_type == "formula"]
+        assert len(fm_chunks) == 1
+        assert r"E=mc^2" in fm_chunks[0].text
+
+    def test_display_formula_uses_block_delimiters(self):
+        from src.documents.elements import FormulaElement
+        doc = Document(
+            filename="book.pdf", content="",
+            elements=[FormulaElement(latex=r"\nabla\cdot\mathbf{E}", display=True)],
+        )
+        chunks = chunk_document(doc)
+        fm = [c for c in chunks if c.element_type == "formula"][0]
+        assert fm.text.startswith("$$")
+        assert fm.text.endswith("$$")
+
+    def test_elements_only_no_text(self):
+        """Document with only elements (no text content) should still chunk."""
+        from src.documents.elements import ImageElement, TableElement
+        doc = Document(filename="book.pdf", elements=[
+            ImageElement(caption="Figure 1"),
+            TableElement(markdown="| X | Y |\n|---|---|"),
+        ])
+        chunks = chunk_document(doc)
+        assert len(chunks) == 2
+        assert chunks[0].element_type == "image"
+        assert chunks[1].element_type == "table"
+
+    def test_text_and_elements_both_chunked(self):
+        """Text content + elements should produce mixed chunks."""
+        from src.documents.elements import ImageElement
+        doc = Document(
+            filename="book.pdf",
+            content="Chapter 1 text content here.",
+            elements=[ImageElement(caption="Figure 1")],
+        )
+        chunks = chunk_document(doc)
+        types = {c.element_type for c in chunks}
+        assert "text" in types
+        assert "image" in types

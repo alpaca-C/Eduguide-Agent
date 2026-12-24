@@ -5,6 +5,7 @@ asyncio_mode = "auto"
 
 [tool.coverage.run]
 # ── Coverage: which source to measure ───────────────────────────
+branch = true
 source = ["src"]
 omit = [
     "src/__init__.py",
@@ -16,8 +17,7 @@ omit = [
     "src/monitoring/__init__.py",
     "src/prompts/__init__.py",
     "src/tools/__init__.py",
-    # CLI tools / evaluation — not part of QA runtime
-    "src/evaluation/*",
+    # CLI entry — not part of QA runtime
     "src/main.py",
     # External IO only — mock cost >> value
     "src/documents/parser.py",

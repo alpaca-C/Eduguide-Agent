@@ -19,9 +19,10 @@ logger = logging.getLogger(__name__)
 
 
 class QueryRewriter(BaseAgent):
-    """Expands a student question into 3-5 search-optimized keywords.
+    """Expands a student question into 1-5 search-optimized keywords.
 
-    Accepts StructuredPrompt (GSSC, preferred), RewriterContext (typed), or raw history.
+    Simple questions → 1-2 queries. Multi-aspect questions → up to 5.
+    Complex decomposition is left to Planner (Executor handles sub-questions).
     Cost: 1 fast LLM call (~200 tokens output). Adds ~1s latency.
     """
 

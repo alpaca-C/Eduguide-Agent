@@ -84,7 +84,7 @@ class SemanticMemory:
 
     async def search(
         self, query: str, top_k: int = 5,
-        filter_docs: set[str] | None = None,
+        filter_docs: set[str] | None = None, owner_id: str = "",
     ) -> ToolResult:
         """Hybrid search with RRF fusion across dense + sparse + graph sources.
 
@@ -106,7 +106,10 @@ class SemanticMemory:
         # ── Source 1+2: Dense + Sparse from vector store ─────────────
         if vs is not None:
             try:
-                hybrid = vs.search_hybrid(query, top_k=top_k * 2, filter_docs=filter_docs)
+                hybrid = vs.search_hybrid(
+                    query, top_k=top_k * 2, filter_docs=filter_docs,
+                    owner_id=owner_id,
+                )
                 if hybrid.get("dense"):
                     results_by_source.append(("dense", hybrid["dense"]))
                 if hybrid.get("sparse"):
@@ -114,7 +117,10 @@ class SemanticMemory:
             except AttributeError:
                 # Fallback for old vector store without search_hybrid
                 try:
-                    dense_results = vs.search(query, top_k=top_k * 2, filter_docs=filter_docs)
+                    dense_results = vs.search(
+                        query, top_k=top_k * 2, filter_docs=filter_docs,
+                        owner_id=owner_id,
+                    )
                     if dense_results:
                         results_by_source.append(("dense", dense_results))
                 except Exception as e:
@@ -125,11 +131,15 @@ class SemanticMemory:
         if kg is not None:
             try:
                 if filter_docs:
-                    kg_concepts = kg.search_concepts_by_docs(query, filter_docs, limit=top_k)
+                    kg_concepts = kg.search_concepts_by_docs(
+                        query, filter_docs, limit=top_k, owner_id=owner_id,
+                    )
                 else:
-                    kg_concepts = kg.search_concepts(query, limit=top_k)
+                    kg_concepts = kg.search_concepts(
+                        query, limit=top_k, owner_id=owner_id,
+                    )
                 for c in kg_concepts:
-                    neighbors = kg.get_neighbors(c.id)
+                    neighbors = kg.get_neighbors(c.id, owner_id=owner_id)
                     if neighbors:
                         c.metadata["neighbors"] = [
                             {"name": n["concept_name"], "relation": n["relation_type"]}
@@ -208,96 +218,116 @@ class SemanticMemory:
     # ── Standalone search methods ────────────────────────────────────────
 
     def search_dense(self, query: str, top_k: int = 10,
-                     filter_docs: set[str] | None = None) -> list[dict]:
+                     filter_docs: set[str] | None = None,
+                     owner_id: str = "") -> list[dict]:
         """Dense (ChromaDB) search only."""
         if self.vector_store is None:
             return []
-        return self.vector_store.search(query, top_k, filter_docs)
+        return self.vector_store.search(query, top_k, filter_docs, owner_id=owner_id)
 
     def search_hybrid_raw(self, query: str, top_k: int = 10,
-                          filter_docs: set[str] | None = None) -> dict:
+                          filter_docs: set[str] | None = None,
+                          owner_id: str = "") -> dict:
         """Return raw dense + sparse results dict (for RRF fusion by callers)."""
         if self.vector_store is None:
             return {"dense": [], "sparse": []}
-        return self.vector_store.search_hybrid(query, top_k * 2, filter_docs)
+        return self.vector_store.search_hybrid(
+            query, top_k * 2, filter_docs, owner_id=owner_id,
+        )
 
     def search_concepts(self, query: str, limit: int = 10,
-                        filter_docs: set[str] | None = None) -> list:
+                        filter_docs: set[str] | None = None,
+                        owner_id: str = "") -> list:
         """Search knowledge graph concepts."""
         if self.knowledge_graph is None:
             return []
         if filter_docs:
-            return self.knowledge_graph.search_concepts_by_docs(query, filter_docs, limit)
-        return self.knowledge_graph.search_concepts(query, limit)
+            return self.knowledge_graph.search_concepts_by_docs(
+                query, filter_docs, limit, owner_id=owner_id,
+            )
+        return self.knowledge_graph.search_concepts(
+            query, limit, owner_id=owner_id,
+        )
 
-    def get_neighbors(self, concept_id: str) -> list[dict]:
+    def get_neighbors(self, concept_id: str, owner_id: str = "") -> list[dict]:
         """Get neighboring concepts in the knowledge graph."""
         if self.knowledge_graph is None:
             return []
-        return self.knowledge_graph.get_neighbors(concept_id)
+        return self.knowledge_graph.get_neighbors(concept_id, owner_id=owner_id)
 
     # ── Document management ──────────────────────────────────────────────
 
-    def index_chunks(self, chunks: list[dict], doc_id: str = ""):
+    def index_chunks(self, chunks: list[dict], doc_id: str = "", owner_id: str = ""):
         """Index chunks into the vector store."""
         if self.vector_store is not None:
-            self.vector_store.index_chunks(chunks, doc_id=doc_id)
+            self.vector_store.index_chunks(chunks, doc_id=doc_id, owner_id=owner_id)
 
-    def add_concepts(self, concepts: list):
+    def add_concepts(self, concepts: list, owner_id: str = ""):
         """Add concepts to the knowledge graph."""
         if self.knowledge_graph is not None:
-            self.knowledge_graph.add_concepts_batch(concepts)
+            self.knowledge_graph.add_concepts_batch(concepts, owner_id=owner_id)
 
-    def add_relations(self, relations: list):
+    def add_relations(self, relations: list, owner_id: str = ""):
         """Add relations to the knowledge graph."""
         if self.knowledge_graph is not None:
-            self.knowledge_graph.add_relations_batch(relations)
+            self.knowledge_graph.add_relations_batch(relations, owner_id=owner_id)
 
-    def remove_document(self, doc_filename: str):
+    def remove_document(self, doc_filename: str, owner_id: str = ""):
         """Remove all data for a document from both stores."""
         if self.vector_store is not None:
-            self.vector_store.remove_document(doc_filename)
+            self.vector_store.remove_document(doc_filename, owner_id=owner_id)
         if self.knowledge_graph is not None:
-            self.knowledge_graph.remove_by_doc(doc_filename)
+            self.knowledge_graph.remove_by_doc(doc_filename, owner_id=owner_id)
 
-    def remove_by_chapter(self, doc_filename: str, chapter_title: str) -> int:
+    def remove_by_chapter(
+        self, doc_filename: str, chapter_title: str, owner_id: str = "",
+    ) -> int:
         """Remove data for a specific chapter. Returns chunks removed."""
         removed = 0
         if self.vector_store is not None:
-            removed = self.vector_store.remove_by_chapter(doc_filename, chapter_title)
+            removed = self.vector_store.remove_by_chapter(
+                doc_filename, chapter_title, owner_id=owner_id,
+            )
         if self.knowledge_graph is not None:
-            self.knowledge_graph.remove_by_chapter(doc_filename, chapter_title)
+            self.knowledge_graph.remove_by_chapter(
+                doc_filename, chapter_title, owner_id=owner_id,
+            )
         return removed
 
-    def clear(self):
-        """Clear all semantic data."""
+    def clear(self, owner_id: str = ""):
+        """Clear semantic data (all of it, or one owner's)."""
         if self.vector_store is not None:
-            self.vector_store.clear()
+            self.vector_store.clear(owner_id=owner_id)
         if self.knowledge_graph is not None:
-            self.knowledge_graph.clear()
+            self.knowledge_graph.clear(owner_id=owner_id)
 
-    def get_doc_names(self) -> list[str]:
+    def get_doc_names(self, owner_id: str = "") -> list[str]:
         """Get unique document filenames from both stores."""
         names: set[str] = set()
         if self.vector_store is not None:
             try:
-                names.update(self.vector_store.get_doc_names())
+                names.update(self.vector_store.get_doc_names(owner_id=owner_id))
             except Exception as e:
                 logger.debug("Failed to get doc names from vector store: %s", e)
         if self.knowledge_graph is not None:
             try:
-                names.update(self.knowledge_graph.get_doc_names())
+                names.update(self.knowledge_graph.get_doc_names(owner_id=owner_id))
             except Exception as e:
                 logger.debug("Failed to get doc names from knowledge graph: %s", e)
         return sorted(names)
 
-    def get_stats(self) -> dict:
+    def get_stats(self, owner_id: str = "") -> dict:
         """Get combined stats from both stores."""
         stats = {"vector_chunks": 0, "kg_concepts": 0, "kg_relations": 0}
         if self.vector_store is not None:
-            stats["vector_chunks"] = len(self.vector_store._all_texts)
+            if owner_id:
+                stats["vector_chunks"] = len(
+                    self.vector_store.get_all_chunk_ids(owner_id=owner_id)
+                )
+            else:
+                stats["vector_chunks"] = len(self.vector_store._all_texts)
         if self.knowledge_graph is not None:
-            kg_stats = self.knowledge_graph.stats()
+            kg_stats = self.knowledge_graph.stats(owner_id=owner_id)
             stats["kg_concepts"] = kg_stats.get("concepts", 0)
             stats["kg_relations"] = kg_stats.get("relations", 0)
             stats["kg_categories"] = kg_stats.get("categories", {})

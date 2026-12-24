@@ -81,6 +81,44 @@ class TestQuestionRouterIntegration:
         assert len(output.metadata.get("target_docs", [])) >= 1
 
     @pytest.mark.asyncio
+    async def test_tool_hint_is_parsed(self, mock_config):
+        """Router should surface tool_hint for DirectSolver."""
+        from src.agents.qa.router import QuestionRouter
+        from src.agents.base import AgentInput
+
+        router = QuestionRouter(mock_config)
+        _patch_router(router, (
+            '{"difficulty": "reasoning", "reason": "结构问题",'
+            ' "target_docs": [], "decomposition": [],'
+            ' "tool_hint": "chapter_overview"}'
+        ))
+
+        output = await router.run(
+            AgentInput(metadata={"question": "NLP有哪些大章", "chat_history": ""})
+        )
+
+        assert output.metadata["tool_hint"] == "chapter_overview"
+
+    @pytest.mark.asyncio
+    async def test_unknown_tool_hint_is_dropped(self, mock_config):
+        """Hallucinated tool names must not reach the solver."""
+        from src.agents.qa.router import QuestionRouter
+        from src.agents.base import AgentInput
+
+        router = QuestionRouter(mock_config)
+        _patch_router(router, (
+            '{"difficulty": "reasoning", "reason": "x",'
+            ' "target_docs": [], "decomposition": [],'
+            ' "tool_hint": "shell_exec"}'
+        ))
+
+        output = await router.run(
+            AgentInput(metadata={"question": "随便问问", "chat_history": ""})
+        )
+
+        assert output.metadata["tool_hint"] == ""
+
+    @pytest.mark.asyncio
     async def test_router_failure_defaults_moderate(self, mock_config):
         """When _llm_retry raises an exception, router should default to moderate (graceful)."""
         from src.agents.qa.router import QuestionRouter
@@ -97,5 +135,6 @@ class TestQuestionRouterIntegration:
         )
 
         assert output.success is True
-        assert output.metadata["difficulty"] == "moderate"  # safe default
+        assert output.metadata["difficulty"] == "reasoning"  # safe default
         assert "failed" in str(output.metadata.get("reason", "")).lower()
+        assert output.metadata["tool_hint"] == ""

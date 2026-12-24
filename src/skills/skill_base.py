@@ -36,6 +36,8 @@ class SkillOutput:
     route: str = ""
     success: bool = True
     error: str = ""
+    images: list = field(default_factory=list)
+    books_used: list[str] = field(default_factory=list)
 
 
 class Skill(ABC):
@@ -45,7 +47,6 @@ class Skill(ABC):
       - name, description: identity for registration and future LLM selection
       - trigger: how this skill gets activated
       - execute(): the actual work
-      - (optional) system_prompt: for community-skill-style self-contained prompts
     """
 
     @property
@@ -74,13 +75,6 @@ class Skill(ABC):
         e.g. ["什么是库仑定律", "高斯定理怎么推导", "电场和磁场有什么区别"]
         """
         return []
-
-    @property
-    def system_prompt(self) -> str:
-        """Optional self-contained prompt (community-skill pattern).
-        Override in toggle-type skills that carry their own prompt.
-        """
-        return ""
 
     @abstractmethod
     async def execute(self, input: SkillInput) -> SkillOutput: ...

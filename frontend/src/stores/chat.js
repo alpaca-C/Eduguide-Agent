@@ -3,7 +3,6 @@ import { ref, watch } from 'vue'
 import { get, post, del } from '@/composables/useAPI'
 
 const SESSION_KEY = 'chat_session_id'
-const USER_KEY = 'chat_user_id'
 
 function loadFromStorage(key) {
   try { return localStorage.getItem(key) || '' } catch { return '' }
@@ -11,16 +10,11 @@ function loadFromStorage(key) {
 function saveToStorage(key, val) {
   try { localStorage.setItem(key, val) } catch { /* ignore */ }
 }
-function generateUserId() {
-  return 'u_' + Math.random().toString(36).slice(2, 10)
-}
 
 export const useChatStore = defineStore('chat', () => {
   const sessionId = ref(loadFromStorage(SESSION_KEY))
-  // Stable user identifier for cross-session episodic memory
-  const userId = ref(loadFromStorage(USER_KEY) || (() => {
-    const id = generateUserId(); saveToStorage(USER_KEY, id); return id
-  })())
+  // Identity is the login cookie, resolved by the server. A client-generated
+  // id must never be sent: it would let one user claim another's memory.
   const chatHistory = ref([])
   const sessions = ref([])
 
@@ -52,7 +46,7 @@ export const useChatStore = defineStore('chat', () => {
   function newConversation() {
     sessionId.value = ''
     chatHistory.value = []
-    localStorage.removeItem(LS_KEY)
+    localStorage.removeItem(SESSION_KEY)
   }
 
   return { sessionId, chatHistory, sessions, refreshSessions, loadSession, deleteSession, newConversation }

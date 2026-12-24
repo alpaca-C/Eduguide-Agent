@@ -17,12 +17,64 @@ import contextvars
 import logging
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Awaitable
+from typing import Any, Callable, Awaitable, Iterator
 
 from .rate_limit import RateLimiter, RateLimitError
 
 logger = logging.getLogger(__name__)
+
+# ── Per-request budget ──────────────────────────────────────────
+#
+# One user question can fan out into many LLM calls (13 chapter summaries,
+# 3 planning rounds × N sub-questions).  These are hard ceilings per request,
+# not per conversation: history is already capped by MemoryManager, so the
+# per-request ceiling is what bounds the worst case.
+#
+# Both are checked *before* a call, so the real total can overshoot by at most
+# one call's output tokens.  0 means unlimited.
+DEFAULT_MAX_LLM_CALLS_PER_REQUEST = 30
+DEFAULT_MAX_TOKENS_PER_REQUEST = 80_000
+
+
+class BudgetExceeded(RuntimeError):
+    """Raised when a request has spent its LLM call/token budget.
+
+    Callers should degrade (return partial results, skip remaining rounds)
+    rather than surfacing this to the user.  Final-answer calls are exempt
+    via budget_exempt(), so a reply is always produced.
+    """
+
+    def __init__(self, reason: str, used: int, limit: int):
+        self.reason = reason
+        self.used = used
+        self.limit = limit
+        super().__init__(
+            f"本次请求的模型预算已用尽（{reason}: {used}/{limit}）"
+        )
+
+
+# Set while a mandatory final-answer call runs.  It bypasses the budget so
+# an exhausted request still returns prose instead of an error.
+_budget_exempt: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "budget_exempt", default=False
+)
+
+
+@contextmanager
+def budget_exempt() -> Iterator[None]:
+    """Temporarily allow LLM calls even after the budget is exhausted.
+
+    Use only for the call that produces the user-visible answer
+    (DirectSolver synthesis, Reflector.review_all, trivial direct answer).
+    """
+    token = _budget_exempt.set(True)
+    try:
+        yield
+    finally:
+        _budget_exempt.reset(token)
+
 
 # ── Per-request tracing ──────────────────────────────────────────
 
@@ -47,6 +99,11 @@ class RequestCounters:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     tool_calls: int = 0
+    budget_exceeded: bool = False
+    # Only True between begin_request()/finish_request().  LLM calls outside
+    # a user request (ingestion, evaluation scripts) must never be capped by
+    # a counter that accumulates for the whole process.
+    active: bool = False
     start_time: float = field(default_factory=time.time)
 
 
@@ -116,6 +173,12 @@ class HookManager:
         # Tool permission map: tool_name → set of allowed agent names
         # Empty set or missing key → all agents allowed
         self._tool_permissions: dict[str, set[str]] = {}
+        # Per-request ceilings (0 = unlimited)
+        self._max_llm_calls = DEFAULT_MAX_LLM_CALLS_PER_REQUEST
+        self._max_tokens = DEFAULT_MAX_TOKENS_PER_REQUEST
+        # init_hooks() must be idempotent: tests (and repeated init_context
+        # calls) must not register the counting hooks twice.
+        self._hooks_initialized = False
 
     # ── Hook registration ────────────────────────────────────────
 
@@ -144,6 +207,28 @@ class HookManager:
         """
         self._tool_permissions = dict(permissions)
 
+    def set_budget(self, max_llm_calls: int = 0, max_tokens: int = 0):
+        """Set per-request ceilings. 0 means unlimited."""
+        self._max_llm_calls = max(0, int(max_llm_calls or 0))
+        self._max_tokens = max(0, int(max_tokens or 0))
+
+    def is_budget_exhausted(self) -> bool:
+        """True when the current request has hit its call or token ceiling.
+
+        Returns False outside an active request, so ingestion/eval batches
+        are never capped by counters shared across the whole process.
+        """
+        counters = _request_counters.get()
+        if not counters.active:
+            return False
+        if self._max_llm_calls and counters.llm_calls >= self._max_llm_calls:
+            return True
+        if self._max_tokens:
+            total = counters.prompt_tokens + counters.completion_tokens
+            if total >= self._max_tokens:
+                return True
+        return False
+
     # ── Request lifecycle ──────────────────────────────────────────
 
     def begin_request(self, request_id: str = ""):
@@ -151,7 +236,7 @@ class HookManager:
         if not request_id:
             request_id = str(uuid.uuid4())[:8]
         _request_id.set(request_id)
-        _request_counters.set(RequestCounters())
+        _request_counters.set(RequestCounters(active=True))
 
     def finish_request(
         self, *, session_id: str = "", question: str = "",
@@ -184,19 +269,22 @@ class HookManager:
             total_tokens = counters.prompt_tokens + counters.completion_tokens
             latency_ms = round(record.total_latency_ms)
             # Print to console (always visible regardless of log level)
+            budget_note = " | BUDGET_EXCEEDED" if counters.budget_exceeded else ""
             print(
                 f"[QA] {rid} | route={route} rounds={rounds} | "
                 f"LLM: {counters.llm_calls} calls, "
                 f"tokens={total_tokens} (in={counters.prompt_tokens} out={counters.completion_tokens}) | "
                 f"tools: {counters.tool_calls} calls | "
-                f"latency: {latency_ms}ms"
+                f"latency: {latency_ms}ms{budget_note}"
             )
             logger.info(
                 "[STATS] req=%s route=%s rounds=%d llm_calls=%d "
-                "tokens(in=%d out=%d total=%d) tool_calls=%d latency=%.0fms",
+                "tokens(in=%d out=%d total=%d) tool_calls=%d latency=%.0fms "
+                "budget_exceeded=%s",
                 rid, route, rounds, counters.llm_calls,
                 counters.prompt_tokens, counters.completion_tokens,
                 total_tokens, counters.tool_calls, latency_ms,
+                counters.budget_exceeded,
             )
             return {
                 "request_id": rid, "route": route, "rounds": rounds,
@@ -204,6 +292,7 @@ class HookManager:
                 "prompt_tokens": counters.prompt_tokens,
                 "completion_tokens": counters.completion_tokens,
                 "tool_calls": counters.tool_calls,
+                "budget_exceeded": counters.budget_exceeded,
                 "latency_ms": round(record.total_latency_ms),
             }
         except Exception as e:
@@ -252,7 +341,26 @@ class HookManager:
                 logger.debug("[HOOK] after_tool hook failed", exc_info=True)
 
     async def fire_before_llm(self, ctx: LLMHookContext) -> None:
-        """Run all before-LLM hooks."""
+        """Run all before-LLM hooks.
+
+        Raises BudgetExceeded before the call when the per-request ceiling is
+        reached, unless a final-answer call is running under budget_exempt().
+        This check lives here (not in a hook) because hooks are individually
+        exception-isolated and could not enforce anything.
+        """
+        if not _budget_exempt.get() and self.is_budget_exhausted():
+            counters = _request_counters.get()
+            counters.budget_exceeded = True
+            if self._max_llm_calls and counters.llm_calls >= self._max_llm_calls:
+                raise BudgetExceeded(
+                    "llm_calls", counters.llm_calls, self._max_llm_calls,
+                )
+            raise BudgetExceeded(
+                "tokens",
+                counters.prompt_tokens + counters.completion_tokens,
+                self._max_tokens,
+            )
+
         for hook in self._before_llm:
             try:
                 await hook(ctx)
@@ -279,6 +387,16 @@ def get_hook_manager() -> HookManager:
     if _hook_manager is None:
         _hook_manager = HookManager()
     return _hook_manager
+
+
+def budget_exhausted() -> bool:
+    """True when the current request is out of LLM budget.
+
+    Fan-out callers (Executor rounds, chapter summaries) use this to stop
+    starting new work instead of walking into BudgetExceeded one call at a
+    time.  Safe before init_hooks(): the manager is created with defaults.
+    """
+    return get_hook_manager().is_budget_exhausted()
 
 
 # ── Default hooks ────────────────────────────────────────────────
@@ -351,36 +469,114 @@ async def _log_after_llm(ctx: LLMHookContext, response: Any):
     )
 
 
-def init_hooks():
+def init_hooks(config=None):
     """Initialize the hook system with default hooks.
 
     Called once at app startup from init_context().
     Registers:
       - Structured logging for tool calls and LLM calls
-      - Tool permission map (DirectSolver → rag_search only)
+      - Tool permission map (DirectSolver → rag_skill only)
       - Rate limits (web_search: 10/min, mineru_ocr: 5/min)
+      - Per-request LLM budget from config (falls back to module defaults)
     """
     manager = get_hook_manager()
 
-    # ── Structured logging ──
-    manager.on_before_tool(_log_before_tool)
-    manager.on_after_tool(_log_after_tool)
-    manager.on_before_llm(_log_before_llm)
-    manager.on_after_llm(_log_after_llm)
+    if config is not None:
+        manager.set_budget(
+            getattr(config, "max_llm_calls_per_request",
+                    DEFAULT_MAX_LLM_CALLS_PER_REQUEST),
+            getattr(config, "max_tokens_per_request",
+                    DEFAULT_MAX_TOKENS_PER_REQUEST),
+        )
 
-    # ── Tool permissions ──
-    manager.set_tool_permissions({
-        # DirectSolver only uses rag_search — enforce it
-        "rag_search": set(),           # all agents allowed
-        "web_search": {"Executor"},    # only Executor (complex path)
-        "mineru_ocr": set(),           # all agents allowed (mainly parser, not agent-called)
-    })
+    if not manager._hooks_initialized:
+        # ── Structured logging ──
+        manager.on_before_tool(_log_before_tool)
+        manager.on_after_tool(_log_after_tool)
+        manager.on_before_llm(_log_before_llm)
+        manager.on_after_llm(_log_after_llm)
 
-    # ── Rate limits ──
-    manager.set_rate_limits({
-        "web_search": (10, 60),       # 10 calls per 60 seconds
-        "mineru_ocr": (5, 60),        # 5 calls per 60 seconds
-        # rag_search is not limited (local, no API cost)
-    })
+        # ── Tool permissions ──
+        manager.set_tool_permissions({
+            # QA retrieval goes through the strategy entry point; raw
+            # rag_search/rag_fullsearch remain callable for internal use.
+            "rag_skill": set(),            # all agents allowed
+            "rag_search": set(),           # all agents allowed (internal)
+            "rag_fullsearch": set(),       # all agents allowed (internal)
+            "web_search": {"Executor", "DirectSolver"},  # permission-gated in chat
+            "mineru_ocr": set(),           # all agents allowed (mainly parser, not agent-called)
+            "chapter_overview": set(),     # all agents allowed
+        })
 
-    logger.info("Harness hooks initialized (logging + permissions + rate limits)")
+        # ── Rate limits ──
+        manager.set_rate_limits({
+            "web_search": (10, 60),       # 10 calls per 60 seconds
+            "mineru_ocr": (5, 60),        # 5 calls per 60 seconds
+            # Summaries hit the LLM (up to 15 chapters per call), so cap the
+            # number of calls rather than the number of chapters.
+            "chapter_overview": (6, 60),
+            # rag_search is not limited (local, no API cost)
+        })
+        manager._hooks_initialized = True
+
+    logger.info(
+        "Harness hooks initialized (logging + permissions + rate limits + "
+        "budget=%d calls/%d tokens per request)",
+        manager._max_llm_calls, manager._max_tokens,
+    )
+
+
+# ── Public helper: invoke an LLM through harness hooks ──────────────
+
+async def invoke_llm(
+    llm,                    # ChatOpenAI instance
+    messages: list,         # list of LangChain messages
+    *,
+    agent_name: str = "unknown",
+    model: str = "",
+) -> Any:
+    """Invoke an LLM with harness before/after hooks.
+
+    Use this when calling an LLM outside of BaseAgent._llm_retry()
+    (e.g. from a Skill or any standalone module that creates its own
+    ChatOpenAI via create_llm()).
+
+    Hooks fire for structured logging, token tracking, and per-request
+    counters. Hook failures are silently ignored — they never break
+    the LLM call.  BudgetExceeded is the one exception: it is raised on
+    purpose so the caller can degrade.
+    """
+    # ── Before-LLM hooks ──
+    try:
+        manager = get_hook_manager()
+        if manager is not None:
+            ctx = LLMHookContext(
+                request_id=get_request_id(),
+                agent_name=agent_name,
+                model=model,
+                message_count=len(messages),
+            )
+            await manager.fire_before_llm(ctx)
+    except BudgetExceeded:
+        raise
+    except Exception:
+        pass
+
+    # ── Invoke ──
+    response = await llm.ainvoke(messages)
+
+    # ── After-LLM hooks ──
+    try:
+        manager = get_hook_manager()
+        if manager is not None:
+            ctx = LLMHookContext(
+                request_id=get_request_id(),
+                agent_name=agent_name,
+                model=model,
+                message_count=len(messages),
+            )
+            await manager.fire_after_llm(ctx, response)
+    except Exception:
+        pass
+
+    return response

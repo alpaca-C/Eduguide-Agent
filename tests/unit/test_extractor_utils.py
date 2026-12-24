@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from src.agents.extractor import (
-    _build_chapter_batches,
+    _build_window_batches,
     _parse_json_response,
     _build_batch_input,
 )
@@ -17,76 +17,62 @@ from src.agents.extractor import (
 # ── Helpers ────────────────────────────────────────────────────────────
 
 def _make_chunk(chunk_index=0, doc_filename="test.pdf",
-                chapter_title=None, text="sample text"):
+                chapter_title=None, text="sample text", chunk_id=None):
     """Create a mock TextChunk."""
     chunk = MagicMock()
     chunk.chunk_index = chunk_index
     chunk.doc_filename = doc_filename
     chunk.chapter_title = chapter_title
     chunk.text = text
+    chunk.chunk_id = chunk_id or f"{doc_filename}_Ch1_{chunk_index}"
     return chunk
 
 
 # ========================================================================
-# _build_chapter_batches
+# _build_window_batches
 # ========================================================================
 
-class TestBuildChapterBatches:
+class TestBuildWindowBatches:
     def test_empty_chunks_returns_empty(self):
-        batches = _build_chapter_batches([], max_batch_size=3)
-        assert batches == []
+        assert _build_window_batches([]) == []
 
     def test_single_chunk_single_batch(self):
-        chunks = [_make_chunk(0)]
-        batches = _build_chapter_batches(chunks, max_batch_size=3)
+        batches = _build_window_batches([_make_chunk(0)], window_size=3)
         assert len(batches) == 1
         assert len(batches[0]) == 1
 
-    def test_batch_size_limit_splits(self):
-        """When batch reaches max size, next chunk starts a new batch."""
+    def test_short_document_is_one_window(self):
         chunks = [_make_chunk(i) for i in range(5)]
-        batches = _build_chapter_batches(chunks, max_batch_size=2)
-        # 5 chunks, max 2 per batch → 3 batches (2+2+1)
-        assert len(batches) == 3
-        assert len(batches[0]) == 2
-        assert len(batches[1]) == 2
-        assert len(batches[2]) == 1
+        batches = _build_window_batches(chunks, window_size=20)
+        assert len(batches) == 1
+        assert len(batches[0]) == 5
 
-    def test_chapter_boundary_splits(self):
-        """Chunks from different chapters should not be mixed."""
-        chunks = [
-            _make_chunk(0, chapter_title="第一章"),
-            _make_chunk(1, chapter_title="第一章"),
-            _make_chunk(2, chapter_title="第二章"),
-            _make_chunk(3, chapter_title="第二章"),
-        ]
-        batches = _build_chapter_batches(chunks, max_batch_size=5)
-        assert len(batches) == 2
-        # All chapter 1 chunks in batch 0
-        assert all(c.chapter_title == "第一章" for c in batches[0])
-        # All chapter 2 chunks in batch 1
-        assert all(c.chapter_title == "第二章" for c in batches[1])
+    def test_windows_overlap_and_cover_everything(self):
+        chunks = [_make_chunk(i) for i in range(50)]
+        batches = _build_window_batches(chunks, window_size=20, stride=12)
+        assert len(batches) > 1
+        seen = {c.chunk_id for batch in batches for c in batch}
+        assert seen == {c.chunk_id for c in chunks}
+        # Consecutive windows share window_size - stride chunks
+        first = {c.chunk_id for c in batches[0]}
+        second = {c.chunk_id for c in batches[1]}
+        assert len(first & second) == 8
 
-    def test_document_boundary_splits(self):
-        """Chunks from different documents should not be mixed."""
-        chunks = [
-            _make_chunk(0, doc_filename="a.pdf"),
-            _make_chunk(1, doc_filename="b.pdf"),
-        ]
-        batches = _build_chapter_batches(chunks, max_batch_size=5)
-        assert len(batches) == 2
+    def test_windows_never_mix_documents(self):
+        chunks = [_make_chunk(i, doc_filename="a.pdf") for i in range(30)]
+        chunks += [_make_chunk(i, doc_filename="b.pdf") for i in range(30)]
+        batches = _build_window_batches(chunks, window_size=20, stride=12)
+        for batch in batches:
+            assert len({c.doc_filename for c in batch}) == 1
 
-    def test_no_chapter_title_uses_doc_filename(self):
-        """When chapter_title is None, doc_filename is used as grouping key."""
-        chunks = [
-            _make_chunk(0, doc_filename="a.pdf", chapter_title=None),
-            _make_chunk(1, doc_filename="a.pdf", chapter_title=None),
-            _make_chunk(2, doc_filename="b.pdf", chapter_title=None),
-        ]
-        batches = _build_chapter_batches(chunks, max_batch_size=5)
-        assert len(batches) == 2
-        assert len(batches[0]) == 2  # a.pdf chunks together
-        assert len(batches[1]) == 1  # b.pdf chunk alone
+    def test_unsorted_input_is_sorted_by_position(self):
+        chunks = [_make_chunk(i) for i in (5, 0, 3, 1, 4, 2)]
+        batches = _build_window_batches(chunks, window_size=2, stride=1)
+        ordered = [c.chunk_index for batch in batches for c in batch]
+        # Every window should start at a position <= the next window's start
+        starts = [batch[0].chunk_index for batch in batches]
+        assert starts == sorted(starts)
+        assert min(ordered) == 0 and max(ordered) == 5
 
 
 # ========================================================================
@@ -163,7 +149,7 @@ class TestBuildBatchInput:
         )
         assert source_file == "notes.txt"
         assert source_chapter is None
-        assert "文件: notes.txt" in combined
+        assert "[片段 0 | notes.txt]" in combined
 
     def test_truncates_long_text(self):
         """Text longer than chunk_max_chars should be truncated."""

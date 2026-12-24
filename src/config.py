@@ -34,6 +34,12 @@ class Configuration(BaseSettings):
     llm_temperature: float = Field(default=0.0)
     llm_max_tokens: int = Field(default=6000)
 
+    # Hard per-request ceilings (0 = unlimited).  A chapter-overview request
+    # can fan out into 13+ summaries; a calculating request can run 3 rounds.
+    # These bound the worst case while still letting a normal Q&A through.
+    max_llm_calls_per_request: int = Field(default=30)
+    max_tokens_per_request: int = Field(default=80000)
+
     # Chapter detection models (fall back to llm_model_id when empty)
     llm_chapter_detect_model: str = Field(default="")
     llm_chapter_review_model: str = Field(default="")
@@ -48,7 +54,7 @@ class Configuration(BaseSettings):
     chunk_size: int = Field(default=800)
     chunk_overlap: int = Field(default=150)
     extract_batch_size: int = Field(default=25)
-    extract_chunk_max_chars: int = Field(default=300)
+    extract_chunk_max_chars: int = Field(default=1200)
     extract_max_concepts_per_batch: int = Field(default=30)
 
     # ── Concurrency ──────────────────────────────────────────────────
@@ -57,6 +63,53 @@ class Configuration(BaseSettings):
 
     # ── Storage ──────────────────────────────────────────────────────
     memory_db_path: str = Field(default="")
+
+    # ── Authentication / tenancy ─────────────────────────────────────
+    # Local username/password auth with an HttpOnly session cookie. The
+    # first registered user becomes admin; public registration is closed
+    # by default after that.
+    auth_enabled: bool = Field(default=True)
+    auth_db_path: str = Field(default="")
+    auth_cookie_name: str = Field(default="ra_session")
+    auth_cookie_secure: bool = Field(default=False)
+    auth_session_ttl_days: int = Field(default=7)
+    auth_allow_registration: bool = Field(default=False)
+    # Optional first-boot bootstrap; remove the env vars after it runs.
+    auth_bootstrap_username: str = Field(default="")
+    auth_bootstrap_password: str = Field(default="")
+
+    # Browser origins allowed to call the API with credentials. A wildcard
+    # is intentionally NOT supported together with cookies.
+    cors_allow_origins: str = Field(
+        default=(
+            "http://localhost:7860,http://127.0.0.1:7860,"
+            "http://localhost:5173,http://127.0.0.1:5173"
+        )
+    )
+
+    # ── Episodic memory retention ────────────────────────────────────
+    # Experiences older than this disappear from recall and are lazily
+    # purged from SQLite + Chroma. 0 = keep forever.
+    episode_ttl_days: int = Field(default=180)
+    episode_purge_interval_hours: int = Field(default=24)
+    # Explicit switch for environments without the embedding model.
+    episodic_enable_chroma: bool = Field(default=True)
+
+    # Local embedding model for episodic vectors. Falls back to
+    # EMBEDDING_MODEL_PATH / BGE_M3_MODEL_PATH, then the HF model ID.
+    embedding_model_path: str = Field(default="")
+    bge_m3_model_path: str = Field(default="")
+
+    # ── Chat attachments (session-scoped working memory) ─────────────
+    # Files uploaded from the QA composer live only in the current session;
+    # nothing here is indexed into ChromaDB / KG / episodic memory.
+    chat_attachment_max_mb: int = Field(default=10)
+    chat_attachment_max_files: int = Field(default=5)
+    chat_attachment_context_chars: int = Field(default=8000)
+    # Session-local retrieval over attachment page chunks (no embeddings).
+    chat_attachment_chunk_chars: int = Field(default=800)
+    chat_attachment_top_k: int = Field(default=6)
+    chat_attachment_visual_max_pages: int = Field(default=3)
 
     # ── Context Builder (GSSC pipeline) ──────────────────────────────
     context_token_budget: int = Field(default=3000)

@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import zipfile
 from pathlib import Path
 from typing import Optional
@@ -157,7 +158,7 @@ def load_custom_dataset(
             "relevant_chunks": ["physics.pdf_42", "physics.pdf_78"],
             "relevant_concepts": ["高斯定理", "电场强度"],
             "expected_keywords": ["封闭曲面", "通量", "电荷代数和"],
-            "difficulty": "moderate"
+            "difficulty": "reasoning"
         },
         ...
     ]
@@ -195,6 +196,80 @@ def load_custom_dataset(
     return corpus, queries, qrels
 
 
+def normalize_chunk_id(chunk_id: str) -> str:
+    """Drop the `_vN` suffix the vector store adds when an id collides.
+
+    Re-importing a chapter appends `_v1`, `_v2`... to the base id, so an
+    annotation written against an earlier import can still point at the same
+    logical chunk.
+    """
+    return re.sub(r"_v\d+$", "", chunk_id or "")
+
+
+def filter_qrels_to_corpus(
+    corpus_ids: set[str],
+    queries: dict[str, str],
+    qrels: dict[str, dict[str, int]],
+    *,
+    drop_zero_label: bool = True,
+) -> tuple[dict[str, str], dict[str, dict[str, int]], dict]:
+    """Drop labels that no longer exist in the index and report the loss.
+
+    The annotations in data/eval were written against an older index; after a
+    re-OCR and re-import some chunk ids (and whole chapters) are gone.  Both
+    retrieval arms must be scored on the same surviving label set, otherwise
+    the comparison is uninterpretable.
+    """
+    live: dict[str, str] = {}
+    for cid in corpus_ids:
+        live.setdefault(cid, cid)
+        live.setdefault(normalize_chunk_id(cid), cid)
+
+    kept_queries: dict[str, str] = {}
+    kept_qrels: dict[str, dict[str, int]] = {}
+    labels_total = labels_kept = ids_rewritten = 0
+    dropped_questions = 0
+
+    for qid, query in queries.items():
+        labels = qrels.get(qid, {})
+        labels_total += len(labels)
+        mapped: dict[str, int] = {}
+        for cid, grade in labels.items():
+            if cid in corpus_ids:
+                resolved = cid
+            else:
+                resolved = live.get(normalize_chunk_id(cid), "")
+                if resolved:
+                    ids_rewritten += 1
+            if resolved:
+                mapped[resolved] = max(mapped.get(resolved, 0), int(grade))
+        labels_kept += len(mapped)
+
+        if not mapped and drop_zero_label:
+            dropped_questions += 1
+            continue
+        kept_queries[qid] = query
+        kept_qrels[qid] = mapped
+
+    report = {
+        "corpus_size": len(corpus_ids),
+        "labels_total": labels_total,
+        "labels_kept": labels_kept,
+        "labels_dropped": labels_total - labels_kept,
+        "ids_rewritten": ids_rewritten,
+        "questions_total": len(queries),
+        "questions_dropped_zero_label": dropped_questions,
+        "questions_remaining": len(kept_queries),
+    }
+    logger.info(
+        "Label hygiene: labels %d → %d (dropped %d, %d rewritten) | "
+        "questions %d → %d (dropped %d with no live label)",
+        labels_total, labels_kept, report["labels_dropped"], ids_rewritten,
+        len(queries), len(kept_queries), dropped_questions,
+    )
+    return kept_queries, kept_qrels, report
+
+
 def create_sample_dataset(output_path: str = ""):
     """
     Generate a sample custom evaluation file to show the expected format.
@@ -208,7 +283,7 @@ def create_sample_dataset(output_path: str = ""):
             "relevant_chunks": [],
             "relevant_concepts": ["库仑定律", "点电荷", "静电力"],
             "expected_keywords": ["库仑", "电荷", "距离平方反比", "1785年"],
-            "difficulty": "moderate",
+            "difficulty": "reasoning",
         },
         {
             "question_id": "q002",
@@ -216,7 +291,7 @@ def create_sample_dataset(output_path: str = ""):
             "relevant_chunks": [],
             "relevant_concepts": ["高斯定理", "库仑定律", "电场强度", "电通量"],
             "expected_keywords": ["推导", "等价", "麦克斯韦方程组"],
-            "difficulty": "complex",
+            "difficulty": "calculating",
         },
         {
             "question_id": "q003",
@@ -224,7 +299,7 @@ def create_sample_dataset(output_path: str = ""):
             "relevant_chunks": [],
             "relevant_concepts": ["高斯定理", "无限大带电平面", "高斯面"],
             "expected_keywords": ["对称性", "圆柱形高斯面", "通量", "2ε₀", "右侧"],
-            "difficulty": "moderate",
+            "difficulty": "reasoning",
         },
         {
             "question_id": "q004",
@@ -232,7 +307,7 @@ def create_sample_dataset(output_path: str = ""):
             "relevant_chunks": [],
             "relevant_concepts": ["电势", "电场强度", "电位差"],
             "expected_keywords": ["标量", "矢量", "梯度", "积分"],
-            "difficulty": "moderate",
+            "difficulty": "reasoning",
         },
         {
             "question_id": "q005",
@@ -240,7 +315,7 @@ def create_sample_dataset(output_path: str = ""):
             "relevant_chunks": [],
             "relevant_concepts": ["静电场", "导体", "静电平衡"],
             "expected_keywords": ["等势体", "内部电场为零", "表面电荷", "屏蔽"],
-            "difficulty": "moderate",
+            "difficulty": "reasoning",
         },
     ]
 

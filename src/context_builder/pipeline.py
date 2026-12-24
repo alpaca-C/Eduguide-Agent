@@ -24,7 +24,7 @@ class GSSCPipeline:
         prompt = await pipeline.run(
             question="什么是高斯定理",
             session_id="abc123",
-            difficulty="complex",
+            difficulty="calculating",
             search_results=[...],
             feedback="需要补充矢量性",
             current_round=2,
@@ -56,7 +56,7 @@ class GSSCPipeline:
         self,
         question: str,
         session_id: str = "",
-        difficulty: str = "moderate",
+        difficulty: str = "reasoning",
         planner_output: list[dict] | None = None,
         search_results: list | None = None,
         feedback: str = "",
@@ -69,8 +69,8 @@ class GSSCPipeline:
         Args:
             question: User's current question.
             session_id: Session for conversation history.
-            difficulty: "trivial" | "moderate" | "complex".
-            planner_output: Planner's sub-question plan (complex path).
+            difficulty: "trivial" | "reasoning" | "calculating".
+            planner_output: Planner's sub-question plan (calculating path).
             search_results: Executor's search results from current round.
             feedback: Reflector's feedback from previous round.
             current_round: Current reflection round (1, 2, or 3).

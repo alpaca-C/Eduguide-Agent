@@ -4,20 +4,15 @@
 
 from __future__ import annotations
 
-import pytest
 from unittest.mock import MagicMock
 
-from tests.integration.conftest import (
-    MockLLMResponse,
-    ROUTER_TRIVIAL_JSON,
-    ROUTER_MODERATE_JSON,
-    ROUTER_COMPLEX_JSON,
-    REWRITER_OUTPUT,
-    PLANNER_PLAN_JSON,
-    PLANNER_SOLVE_OUTPUT,
-    REFLECTOR_SUFFICIENT_JSON,
-)
+import pytest
 
+from tests.integration.conftest import (
+    REWRITER_OUTPUT,
+    ROUTER_TRIVIAL_JSON,
+    MockLLMResponse,
+)
 
 # ── Mock helpers ──────────────────────────────────────────────────
 
@@ -26,15 +21,6 @@ def _make_fake_retry(response_text: str):
     async def _fake(messages, llm=None, max_retries=2):
         return MockLLMResponse(response_text)
     return _fake
-
-
-def _patch_all_sub_agents(qa, router_json, rewriter_text, planner_json, solver_text, reflector_json):
-    """Replace _llm_retry on all sub-agents inside a QASystem instance."""
-    qa._router._llm_retry = _make_fake_retry(router_json)
-    qa._solver._llm_retry = _make_fake_retry("")  # synthesis — not used in moderate path
-    qa._solver._rewriter._llm_retry = _make_fake_retry(rewriter_text)
-    qa._planner._llm_retry = _make_fake_retry(planner_json)  # used for plan()
-    qa._reflector._llm_retry = _make_fake_retry(reflector_json)
 
 
 def _setup_mock_backends():
@@ -86,6 +72,7 @@ class TestOrchestratorTrivial:
 
             qa = QASystem(mock_config)
             qa._router._llm_retry = _make_fake_retry(ROUTER_TRIVIAL_JSON)
+            qa._rewriter._llm_retry = _make_fake_retry(REWRITER_OUTPUT)
 
             result = await qa.answer("你好", doc_filter=None, chat_history=None)
 
@@ -97,88 +84,8 @@ class TestOrchestratorTrivial:
             _teardown_mock_backends(orig_vs, orig_kg)
 
 
-class TestOrchestratorModerate:
-    """Tests for moderate (single-concept) routing."""
-
-    @pytest.mark.asyncio
-    async def test_moderate_question_uses_direct_solver(self, mock_config):
-        """A single-concept question should route to DirectSolver with tool calls."""
-        orig_vs, orig_kg = _setup_mock_backends()
-        try:
-            from src.agents.qa.orchestrator import QASystem
-
-            qa = QASystem(mock_config)
-            qa._router._llm_retry = _make_fake_retry(ROUTER_MODERATE_JSON)
-            qa._solver._llm_retry = _make_fake_retry("综合答案：库仑定律是...")
-            qa._rewriter._llm_retry = _make_fake_retry(REWRITER_OUTPUT)
-
-            result = await qa.answer(
-                "什么是库仑定律？", doc_filter=None, chat_history=None,
-            )
-
-            assert result["route"] == "moderate", f"Expected moderate, got {result['route']}"
-            assert result["rounds"] >= 1
-            assert len(result["tool_calls"]) > 0
-            # Should have called rag_search
-            assert any(tc["tool"] == "rag_search" for tc in result["tool_calls"])
-        finally:
-            _teardown_mock_backends(orig_vs, orig_kg)
-
-
-class TestOrchestratorComplex:
-    """Tests for complex (multi-step reasoning) routing."""
-
-    @pytest.mark.asyncio
-    async def test_complex_question_plans_and_solves(self, mock_config):
-        """A complex question should go through Planner→Executor→Solver→Reflector."""
-        orig_vs, orig_kg = _setup_mock_backends()
-        try:
-            from src.agents.qa.orchestrator import QASystem
-
-            qa = QASystem(mock_config)
-            qa._router._llm_retry = _make_fake_retry(ROUTER_COMPLEX_JSON)
-            qa._planner._llm_retry = _make_fake_retry(PLANNER_PLAN_JSON)
-            qa._reflector._llm_retry = _make_fake_retry(REFLECTOR_SUFFICIENT_JSON)
-            # Executor uses rewriter internally
-            qa._executor._rewriter._llm_retry = _make_fake_retry(REWRITER_OUTPUT)
-
-            result = await qa.answer(
-                "麦克斯韦方程组如何从库仑定律和高斯定理推导？",
-                doc_filter=None, chat_history=None,
-            )
-
-            assert result["route"] == "complex", f"Expected complex, got {result['route']}"
-            assert result["rounds"] >= 1
-            assert len(result["reply"]) > 0
-            assert len(result["tool_calls"]) > 0
-        finally:
-            _teardown_mock_backends(orig_vs, orig_kg)
-
-
 class TestOrchestratorEdgeCases:
     """Edge case tests for orchestrator behavior."""
-
-    @pytest.mark.asyncio
-    async def test_router_graceful_degradation(self, mock_config):
-        """When router returns malformed JSON, orchestrator should still work."""
-        orig_vs, orig_kg = _setup_mock_backends()
-        try:
-            from src.agents.qa.orchestrator import QASystem
-
-            qa = QASystem(mock_config)
-            qa._router._llm_retry = _make_fake_retry("bad json {{")
-            qa._solver._llm_retry = _make_fake_retry("兜底答案")
-            qa._rewriter._llm_retry = _make_fake_retry(REWRITER_OUTPUT)
-
-            result = await qa.answer(
-                "随机问题", doc_filter=None, chat_history=None,
-            )
-
-            assert result["route"] in ("moderate", "complex_fallback"), \
-                f"Expected moderate or complex_fallback, got {result['route']}"
-            assert "reply" in result
-        finally:
-            _teardown_mock_backends(orig_vs, orig_kg)
 
     @pytest.mark.asyncio
     async def test_chat_history_injection(self, mock_config):

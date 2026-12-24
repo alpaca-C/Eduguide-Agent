@@ -177,7 +177,7 @@ class TestSessionContract:
         mock_deps.store.get_chat_history.return_value = [
             {"role": "user", "content": "hello"},
         ]
-        mock_deps.store.delete_session.return_value = None
+        mock_deps.store.delete_session.return_value = True
 
         with mock_deps.patch():
             from src.api import app

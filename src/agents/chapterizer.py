@@ -117,45 +117,67 @@ class ChapterizerAgent(BaseAgent):
         logger.info("[CHAPTERIZER] ====== start detect_all for %s (%d chars) ======",
                      fname, len(doc.content))
 
+        # ---- Fast path: DOCX structure (Heading styles / bold 黑体 lines) ----
+        # DOCX has no page numbers, so the word-processor structure is the
+        # most reliable chapter signal. Use it directly — no LLM call.
+        docx_headings = doc.metadata.get("docx_headings") or []
+        if docx_headings:
+            chapters = _chapters_from_docx_headings(doc, docx_headings)
+            if len(chapters) >= 2:
+                logger.info(
+                    "[CHAPTERIZER] DOCX structure: %d chapters via %s, skipping LLM",
+                    len(chapters), docx_headings[0].get("source", "?"),
+                )
+                logger.info("[CHAPTERIZER] ====== DONE (docx structure) in %.1fs, %d chapters ======",
+                             _time.time() - _total_t0, len(chapters))
+                return chapters
+            logger.info("[CHAPTERIZER] DOCX structure produced %d chapter(s), "
+                        "falling back to LLM detection", len(chapters))
+
+        # ---- Fast path: PDF embedded outline (bookmarks) ----
+        # The outline carries physical page numbers, so no LLM and no VLM
+        # call is needed; page ranges are used directly by the importer.
+        pdf_outline = doc.metadata.get("pdf_toc_chapters") or []
+        if pdf_outline:
+            chapters = _chapters_from_pdf_outline(pdf_outline)
+            if len(chapters) >= 2:
+                logger.info(
+                    "[CHAPTERIZER] PDF outline: %d chapters (level %s), skipping LLM",
+                    len(chapters), doc.metadata.get("pdf_toc_level", "?"),
+                )
+                logger.info(
+                    "[CHAPTERIZER] ====== DONE (pdf outline) in %.1fs, %d chapters ======",
+                    _time.time() - _total_t0, len(chapters),
+                )
+                return chapters
+            logger.info(
+                "[CHAPTERIZER] PDF outline produced %d chapter(s), falling back",
+                len(chapters),
+            )
+
         # ---- Fast path: VLM pre-detected chapters ----
         vlm_chapters: list[str] | None = doc.metadata.get("vlm_chapters")
         if vlm_chapters:
             logger.info("[CHAPTERIZER] using %d VLM pre-detected chapters, "
                          "skipping LLM detection", len(vlm_chapters))
-            meta = [
-                {"title": t, "start_marker": t, "level": 1}
-                for t in vlm_chapters
-            ]
-            chapters = _split_by_meta(doc.content, meta)
+            # VLM already has chapter titles + page ranges — use directly.
+            # _split_by_meta searches OCR text which only covers first 20 pages
+            # and fails for chapters whose body starts after page 20.
+            chapters = []
+            for t in vlm_chapters:
+                clean = _normalize_title(t)
+                if clean:
+                    chapters.append(ChapterInfo(
+                        title=clean, level=1, start_marker=t,
+                        text=f"{clean}（VLM检测，正文位置见页码）",
+                        text_length=0,
+                    ))
             if chapters:
-                await self._report(on_progress, fname,
-                                   f"审核中 (VLM预检测:{len(chapters)}章)...", 1, 2)
-                # Run review for quality check (async, not to_thread)
-                try:
-                    review = await self._llm_review(doc, chapters)
-                except Exception:
-                    logger.warning("[CHAPTERIZER] VLM chapters review failed, "
-                                   "using as-is", exc_info=True)
-                    review = {"verdict": "all_valid", "issues": [], "chapters": []}
+                logger.info("[CHAPTERIZER] ====== DONE (VLM) in %.1fs, %d chapters ======",
+                             _time.time() - _total_t0, len(chapters))
+                return chapters
 
-                reviewed = review.get("chapters", [])
-                if reviewed:
-                    valid_chapters = []
-                    for i, ch in enumerate(chapters):
-                        if i < len(reviewed) and not reviewed[i].get("valid", True):
-                            logger.info("[CHAPTERIZER] VLM review removed: '%s'", ch.title)
-                        else:
-                            valid_chapters.append(ch)
-                    chapters = valid_chapters
-
-                if chapters:
-                    await self._report(on_progress, fname,
-                                       f"审核通过(VLM):{len(chapters)}章", 2, 2)
-                    logger.info("[CHAPTERIZER] ====== DONE (VLM) in %.1fs, %d chapters ======",
-                                 _time.time() - _total_t0, len(chapters))
-                    return chapters
-
-            logger.warning("[CHAPTERIZER] VLM chapters failed review/split, "
+            logger.warning("[CHAPTERIZER] VLM chapters failed to parse, "
                            "falling back to LLM detection")
             # Fall through to normal Reflection loop
 
@@ -286,7 +308,17 @@ class ChapterizerAgent(BaseAgent):
             f"（注：原文共 {len(doc.content)} 字，已截断至前 {MAX_CHARS} 字。"
             f"如目录完整，请据此提取所有章节；如章节列表被截断，仅返回已确认的部分。）"
         ) if truncated else ""
-        user_msg = f"文档：{doc.filename}（前 20 页，共 {len(doc.content)} 字）{truncation_note}\n\n{text}"
+        total_pages = doc.page_count or 0
+        if doc.metadata.get("format") == "pptx":
+            total_pages = doc.metadata.get("total_slides") or total_pages
+        scope = (
+            f"本文件共 {total_pages} 页" if total_pages
+            else f"共 {len(doc.content)} 字"
+        )
+        user_msg = (
+            f"文档：{doc.filename}（前 20 页，{scope}）"
+            f"{truncation_note}\n\n{text}"
+        )
 
         if feedback:
             prompt += f"\n\n**上一轮审核反馈：**\n{feedback}\n请根据反馈重新检测，排除误检项。"
@@ -397,6 +429,59 @@ def _normalize_title(raw: str) -> str:
         title = prefix_en.group(1) + ": " + rest if rest else prefix_en.group(1)
     title = re.sub(r"[\s.。…\-—：:，、]+$", "", title)
     return title.strip()
+
+def _chapters_from_docx_headings(doc: Document, headings: list[dict]) -> list[ChapterInfo]:
+    """Split DOCX content at detected heading character offsets.
+
+    ``docx_headings`` comes from ``parser._parse_docx`` and already carries
+    the offset of each heading in ``Document.content``, so no text search is
+    needed — the split is exact even when headings are just bold 黑体 lines.
+    """
+    ordered = sorted(headings, key=lambda h: int(h.get("offset", 0)))
+    chapters: list[ChapterInfo] = []
+    for i, h in enumerate(ordered):
+        start = max(0, int(h.get("offset", 0)))
+        end = (
+            int(ordered[i + 1].get("offset", len(doc.content)))
+            if i + 1 < len(ordered) else len(doc.content)
+        )
+        text = doc.content[start:end].strip()
+        title = _normalize_title(h.get("title", ""))
+        if not title or not text:
+            continue
+        chapters.append(ChapterInfo(
+            title=title,
+            level=1,
+            start_marker=h.get("title", title),
+            text=text,
+            text_length=len(text),
+        ))
+    return chapters
+
+
+def _chapters_from_pdf_outline(entries: list[dict]) -> list[ChapterInfo]:
+    """Build chapters from a PDF outline; page ranges come from the parser.
+
+    Physical page numbers mean the importer needs no TOC offset. The text is
+    a placeholder because chapter bodies may lie outside the preview window.
+    """
+    chapters: list[ChapterInfo] = []
+    for e in entries:
+        raw_title = (e.get("title") or "").strip()
+        title = _normalize_title(raw_title)
+        if not title:
+            continue
+        start = int(e.get("start_page", 0) or 0)
+        end = int(e.get("end_page", 0) or 0)
+        chapters.append(ChapterInfo(
+            title=title,
+            level=1,
+            start_marker=raw_title,
+            text=f"{title}（PDF内置目录，正文见第{start}-{end}页）",
+            text_length=0,
+        ))
+    return chapters
+
 
 def _clean(title):
     return _normalize_title(title)
@@ -528,6 +613,61 @@ def _find_skip_toc(text: str, pattern: str, start: int = 0) -> int:
     return -1
 
 
+def _occurrences(text: str, needle: str, start: int = 0, end: int | None = None) -> list[int]:
+    positions: list[int] = []
+    end = len(text) if end is None else end
+    pos = text.find(needle, start, end)
+    while pos >= 0:
+        positions.append(pos)
+        pos = text.find(needle, pos + 1, end)
+    return positions
+
+
+def _find_body_occurrence(
+    text: str, needle: str, start: int = 0, end: int | None = None,
+) -> int:
+    """Find the occurrence of a chapter title that is most likely its body heading.
+
+    A chapter listed in the TOC must also have a body heading somewhere in the
+    document. If the only match is inside a TOC-dense region, the chapter is
+    not in this file. When the TOC and body heading are close together (e.g.
+    a PPT contents slide followed immediately by Chapter 1), the body heading
+    may itself look TOC-dense; in that case prefer the second occurrence.
+    """
+    positions = _occurrences(text, needle, start, end)
+    if not positions:
+        return -1
+    for pos in positions:
+        if not _is_toc_region(text, pos):
+            return pos
+    if len(positions) >= 2:
+        return positions[1]
+    return -1
+
+
+def _find_body_title_occurrence(text: str, title: str) -> int:
+    """Find a prefix-less body heading (e.g. "绪论" instead of "第一章 绪论").
+
+    Require the title to start its own line, otherwise common words such as
+    "方法" match prose and make a TOC-only chapter look real.
+    """
+    positions = []
+    pos = text.find(title)
+    while pos >= 0:
+        line_start = text.rfind("\n", 0, pos) + 1
+        if not text[line_start:pos].strip():
+            positions.append(pos)
+        pos = text.find(title, pos + 1)
+    if not positions:
+        return -1
+    for pos in positions:
+        if not _is_toc_region(text, pos):
+            return pos
+    if len(positions) >= 2:
+        return positions[1]
+    return -1
+
+
 def _split_by_meta(text: str, meta: list[dict]) -> list[ChapterInfo]:
     """用 LLM 检测的标记拆分文档（支持空格归一化 + OCR 纠错匹配）.
 
@@ -541,10 +681,10 @@ def _split_by_meta(text: str, meta: list[dict]) -> list[ChapterInfo]:
         title = ch.get("title", "").strip()
         pos = -1
 
-        # 1) Exact match — 但跳过 TOC 区域
+        # 1) Exact match — 必须命中正文，跳过目录区
         for cand in [marker, title]:
             if cand:
-                pos = _find_skip_toc(text, cand)
+                pos = _find_body_occurrence(text, cand)
                 if pos >= 0:
                     logger.debug("_split_by_meta: exact match '%s' at pos %d", cand[:40], pos)
                     break
@@ -554,12 +694,12 @@ def _split_by_meta(text: str, meta: list[dict]) -> list[ChapterInfo]:
             for cand in [marker, title]:
                 norm_cand = _collapse_ws(cand)
                 if norm_cand and len(norm_cand) >= 6:
-                    norm_pos = norm_text.find(norm_cand)
-                    if norm_pos >= 0:
+                    # 目录里也会出现同一标题，逐个别名定位，跳过纯目录命中
+                    for norm_pos in _occurrences(norm_text, norm_cand):
                         # 用 norm_pos 估算原文位置，窗口搜索原始 cand
                         win_start = max(0, norm_pos - 300)
                         win_end = min(len(text), norm_pos + len(cand) + 300)
-                        pos = text.find(cand, win_start, win_end)
+                        pos = _find_body_occurrence(text, cand, win_start, win_end)
                         if pos >= 0:
                             logger.debug(
                                 "_split_by_meta: norm-window match '%s' at pos %d "
@@ -570,13 +710,15 @@ def _split_by_meta(text: str, meta: list[dict]) -> list[ChapterInfo]:
                         # 窗口搜 cand 失败，退而用 prefix 在窗口搜
                         prefix = norm_cand.split()[0] if norm_cand.split() else norm_cand[:4]
                         if len(prefix) >= 4:
-                            pos = text.find(prefix, win_start, win_end)
+                            pos = _find_body_occurrence(text, prefix, win_start, win_end)
                             if pos >= 0:
                                 logger.debug(
                                     "_split_by_meta: norm-window prefix match '%s' at pos %d",
                                     prefix, pos,
                                 )
                                 break
+                    if pos >= 0:
+                        break
 
         # 3) Chapter prefix fallback with OCR correction — 跳过 TOC 区域
         if pos < 0:
@@ -596,6 +738,20 @@ def _split_by_meta(text: str, meta: list[dict]) -> list[ChapterInfo]:
                             "_split_by_meta: prefix fallback '%s' at pos %d (skipped TOC)",
                             prefix, pos,
                         )
+
+        # 4) Title-only fallback — strip chapter prefix, search body text
+        #    Digital PDFs often lack "第X章" markers in the embedded text.
+        if pos < 0:
+            body_title = re.sub(
+                r'^第[零〇一二三四五六七八九十百千\d]+[章童篇]\s*', '', title,
+            ).strip()
+            if body_title and len(body_title) >= 2:
+                pos = _find_body_title_occurrence(text, body_title)
+                if pos >= 0:
+                    logger.debug(
+                        "_split_by_meta: title-only fallback '%s' at pos %d",
+                        body_title[:40], pos,
+                    )
 
         if pos < 0:
             logger.warning(
@@ -666,6 +822,75 @@ def _split_by_meta(text: str, meta: list[dict]) -> list[ChapterInfo]:
             ))
 
     return [c for c in chapters if c.text] if any(c.text_length > 0 for c in chapters) else chapters
+
+
+def _found_in_body(text: str, cand: str) -> bool:
+    """A title is in the body if it appears twice (TOC + heading) or once
+    outside a TOC-dense region. A single occurrence inside the TOC is not
+    evidence that the chapter body exists in this file."""
+    positions = _occurrences(text, cand)
+    if not positions:
+        return False
+    if len(positions) >= 2:
+        return True
+    return not _is_toc_region(text, positions[0])
+
+
+def chapter_body_present(text: str, chapter: ChapterInfo) -> bool:
+    """Whether a chapter heading occurs in body text (outside TOC regions).
+
+    Used to verify chapters detected from a document that may reprint the
+    whole book's TOC while containing only the first chapter. Such TOC-only
+    entries must not be shown as importable chapters.
+    """
+    for cand in (chapter.start_marker, chapter.title):
+        cand = (cand or "").strip()
+        if cand and _found_in_body(text, cand):
+            return True
+
+    # Body headings often drop the "第X章" prefix (e.g. "绪论" instead of
+    # "第一章 绪论"). Search the stripped title outside TOC regions too.
+    body_title = re.sub(
+        r'^第[零〇一二三四五六七八九十百千\d]+[章童篇]\s*', '', chapter.title or "",
+    ).strip()
+    if len(body_title) >= 2 and _find_body_title_occurrence(text, body_title) >= 0:
+        return True
+    return False
+
+
+def drop_absent_chapters(
+    chapters: list[ChapterInfo], full_text: str,
+) -> tuple[list[ChapterInfo], list[str]]:
+    """Drop TOC entries whose chapter body is absent from this file.
+
+    ``_split_by_meta`` can return one chapter per TOC line even when the file
+    only contains the first chapter's body (a common way to distribute a
+    textbook: each PDF/PPTX reprints the whole contents page). Verify each
+    short chapter against the full document text and keep the ones that
+    actually have a heading in the body.
+
+    Chapters with a long preview (≥200 chars) are trusted and never dropped:
+    they clearly contain real body text, and a failed text match is more
+    likely a heading-formatting quirk than a phantom entry. If no chapter at
+    all can be found, keep the original list rather than risk deleting every
+    real chapter.
+    """
+    if len(chapters) <= 1 or not full_text.strip():
+        return chapters, []
+
+    candidates = [c for c in chapters if c.text_length < 200]
+    if not candidates:
+        return chapters, []
+
+    present = {id(c) for c in chapters if chapter_body_present(full_text, c)}
+    if not present:
+        # No chapter matched at all — the matcher is probably failing
+        # (different heading wording), so keep everything.
+        return chapters, []
+
+    kept = [c for c in chapters if c.text_length >= 200 or id(c) in present]
+    dropped = [c.title for c in candidates if id(c) not in present]
+    return kept, dropped
 
 
 # Backward-compat

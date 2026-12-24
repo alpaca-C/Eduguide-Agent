@@ -7,10 +7,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.agents.qa.reflector import Reflector
 from src.agents.base import AgentInput
+from src.agents.qa.reflector import Reflector
 from src.config import Configuration
-
 
 # ── Fixtures ───────────────────────────────────────────────────────────
 
@@ -92,101 +91,51 @@ class TestParseJson:
         # Even incomplete JSON gets defaults from the fallback
         assert "verdict" in result
 
-
-# ========================================================================
-# review
-# ========================================================================
-
-class TestReview:
-    """Tests for Reflector.review() method."""
-
-    @pytest.mark.asyncio
-    async def test_review_sufficient(self, reflector):
-        """Review should return SUFFICIENT verdict when answer is good."""
-        reflector._llm_retry = AsyncMock()
-        reflector._llm_retry.return_value = _make_llm_response({
-            "verdict": "SUFFICIENT",
-            "missing": [],
-            "suggested_queries": [],
-            "issues": [],
-            "reason": "回答完整准确",
-        })
-
-        result = await reflector.review(
-            question="什么是库仑定律",
-            answer="库仑定律描述了...",
-            observations="搜索结果：库仑定律...",
-        )
-
+    def test_parse_latex_final_answer(self):
+        """A single LaTeX backslash must not empty the final answer."""
+        text = '{"final_answer": "答案为 \\frac{14}{3}", "verdict": "SUFFICIENT"}'
+        result = Reflector._parse_json(text)
         assert result["verdict"] == "SUFFICIENT"
-        assert result["missing"] == []
-        assert result["reason"] == "回答完整准确"
-        reflector._llm_retry.assert_called_once()
+        assert result["final_answer"] == r"答案为 \frac{14}{3}"
+
+
+# ========================================================================
+# review_all / run
+# ========================================================================
+
+class TestReviewAllAttachmentContext:
+    """Session attachment evidence is visible to the Reflector only."""
 
     @pytest.mark.asyncio
-    async def test_review_insufficient(self, reflector):
-        """Review should return INSUFFICIENT with gaps when answer is lacking."""
-        reflector._llm_retry = AsyncMock()
-        reflector._llm_retry.return_value = _make_llm_response({
-            "verdict": "INSUFFICIENT",
-            "missing": ["未提及库仑力的矢量性"],
-            "suggested_queries": ["库仑力 矢量叠加"],
-            "issues": ["回答缺少方向信息"],
-            "reason": "库仑力是矢量，回答未提及方向",
-        })
+    async def test_attachment_context_reaches_reflector_prompt(self, reflector):
+        reflector._llm_retry = AsyncMock(return_value=_make_llm_response({
+            "final_answer": "有图", "verdict": "SUFFICIENT",
+            "missing": [], "suggested_queries": [], "issues": [],
+        }))
 
-        result = await reflector.review(
-            question="库仑定律的矢量形式是什么",
-            answer="F=k·q1q2/r²",
-            observations="搜索结果不完整",
+        result = await reflector.review_all(
+            "这个示例有图吗",
+            [{"id": "s1", "question": "示例", "conclusion": "教材未说明"}],
+            attachment_context="=== 本次会话附件资料 ===\n[第 14 页]\nboundary example",
         )
 
-        assert result["verdict"] == "INSUFFICIENT"
-        assert "未提及库仑力的矢量性" in result["missing"]
-        assert "库仑力 矢量叠加" in result["suggested_queries"]
-
-    @pytest.mark.asyncio
-    async def test_review_with_history_context(self, reflector):
-        """Review should include history_ctx in the prompt when provided."""
-        reflector._llm_retry = AsyncMock()
-        reflector._llm_retry.return_value = _make_llm_response({
-            "verdict": "SUFFICIENT",
-            "missing": [],
-            "suggested_queries": [],
-            "issues": [],
-            "reason": "OK",
-        })
-
-        await reflector.review(
-            question="Q", answer="A", observations="O",
-            history_ctx="Previous conversation context",
-        )
-
-        # Verify history_ctx was included in the system message
-        call_args = reflector._llm_retry.call_args[0][0]
-        system_content = call_args[0].content
-        assert "Previous conversation context" in system_content
-
-    @pytest.mark.asyncio
-    async def test_review_handles_llm_response_without_content(self, reflector):
-        """Should handle LLM response objects without .content attribute."""
-        reflector._llm_retry = AsyncMock()
-        # Create a mock that has no 'content' but has a useful __str__
-        resp = MagicMock()
-        del resp.content  # Remove .content so hasattr check fails
-        resp.__str__.return_value = '{"verdict": "SUFFICIENT"}'
-        reflector._llm_retry.return_value = resp
-
-        result = await reflector.review(
-            question="Q", answer="A", observations="O",
-        )
-
+        messages = reflector._llm_retry.call_args[0][0]
+        system = messages[0].content
+        assert "本次会话附件资料" in system
+        assert "boundary example" in system
         assert result["verdict"] == "SUFFICIENT"
 
+    @pytest.mark.asyncio
+    async def test_no_attachment_context_leaves_prompt_clean(self, reflector):
+        reflector._llm_retry = AsyncMock(return_value=_make_llm_response({
+            "verdict": "SUFFICIENT",
+        }))
 
-# ========================================================================
-# run (AgentInput → AgentOutput)
-# ========================================================================
+        await reflector.review_all("什么是AI", [])
+
+        messages = reflector._llm_retry.call_args[0][0]
+        assert "本次会话附件资料" not in messages[0].content
+
 
 class TestRun:
     """Tests for Reflector.run() method."""

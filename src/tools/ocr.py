@@ -15,6 +15,7 @@ import logging
 import os
 import time
 import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import requests
@@ -37,6 +38,21 @@ def _headers() -> dict:
     }
 
 
+@dataclass
+class MinerUResult:
+    """MinerU output plus per-page text anchors.
+
+    ``text`` is the markdown body that parser imports. ``pages`` is only used
+    to map that body back to physical page numbers so scanned-PDF citations
+    can point at the right page image. Each page is
+    ``{"page": <1-based page>, "text": <OCR text on that page>}``.
+    """
+
+    text: str = ""
+    pages: list[dict] = field(default_factory=list)
+    page_count: int = 0
+
+
 # ===========================================================================
 # Public API
 # ===========================================================================
@@ -47,7 +63,8 @@ def parse_pdf(
     max_pages: int | None = None,
     page_range: tuple[int, int] | None = None,
     language: str = "ch",
-) -> str:
+    with_pages: bool = False,
+) -> str | MinerUResult:
     """Parse a PDF using MinerU cloud API. Returns extracted text (markdown).
 
     Args:
@@ -56,18 +73,22 @@ def parse_pdf(
         page_range: Only parse pages [start, end] (1-indexed, both inclusive).
                     Uses server-side page_ranges parameter.
         language: Document language code (ch / en / auto).
+        with_pages: Return a ``MinerUResult`` carrying the markdown body plus
+                    per-page text anchors. Callers that only need text can
+                    leave this False.
 
     Returns:
-        Extracted markdown text, or empty string on failure.
+        Extracted markdown text (or empty string on failure). With
+        ``with_pages=True``, a ``MinerUResult`` whose ``text`` may be empty.
     """
     if not MINERU_TOKEN or "placeholder" in MINERU_TOKEN:
         logger.warning("MinerU token not configured, cannot OCR")
-        return ""
+        return MinerUResult() if with_pages else ""
 
     filepath = Path(filepath)
     if not filepath.exists():
         logger.error("File not found: %s", filepath)
-        return ""
+        return MinerUResult() if with_pages else ""
 
     # ---- Step 0: Build clean PDF from specified pages ----
     # MinerU rejects many real-world PDFs. Render pages to PNG images
@@ -97,16 +118,21 @@ def parse_pdf(
                 page_ranges = f"1-{max_pages}"
         task_data = _submit_upload(upload_path, language, page_ranges=page_ranges)
         if not task_data:
-            return ""
+            return MinerUResult() if with_pages else ""
 
         task_id = task_data.get("task_id", "")
         batch_id = task_data.get("batch_id", "")
 
         result_url = _poll_task(task_id, batch_id)
         if result_url:
-            return _download_and_extract(result_url)
+            # The temp PDF contains pages [start, end] of the original, and
+            # MinerU numbers those output pages from 0 again.
+            page_offset = page_range[0] - 1 if temp_file and page_range else 0
+            return _download_and_extract(
+                result_url, with_pages=with_pages, page_offset=page_offset,
+            )
 
-        return ""
+        return MinerUResult() if with_pages else ""
 
     finally:
         if temp_file is not None and temp_file.exists():
@@ -114,6 +140,7 @@ def parse_pdf(
                 temp_file.unlink()
             except Exception as e:
                 logger.debug("Failed to remove temp OCR file %s: %s", temp_file, e)
+
 
 
 # ===========================================================================
@@ -450,29 +477,123 @@ def _poll_task(task_id: str, batch_id: str) -> str | None:
     return None
 
 
-def _download_and_extract(result_url: str) -> str:
-    """Download the result zip and extract markdown text."""
+def _download_and_extract(
+    result_url: str,
+    with_pages: bool = False,
+    page_offset: int = 0,
+) -> str | MinerUResult:
+    """Download the result zip and extract markdown text.
+
+    When ``with_pages`` is true, also reads MinerU's ``*_content_list.json``
+    and groups its text blocks by ``page_idx``. The JSON is only used as a
+    page locator: the imported body remains the markdown file, so existing
+    parsing/chunking behaviour is unchanged.
+    """
+    empty = MinerUResult() if with_pages else ""
     if not result_url:
-        return ""
+        return empty
     try:
         logger.info("[MinerU] downloading result...")
         resp = requests.get(result_url, timeout=120)
         resp.raise_for_status()
 
         with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+            names = zf.namelist()
             # Find the markdown file
-            md_files = [n for n in zf.namelist() if n.endswith(".md")]
+            md_files = [n for n in names if n.endswith(".md")]
             if not md_files:
-                logger.warning("[MinerU] no markdown in result zip: %s", zf.namelist()[:10])
-                return ""
+                logger.warning("[MinerU] no markdown in result zip: %s", names[:10])
+                return empty
             # Usually one main .md file
             text = zf.read(md_files[0]).decode("utf-8", errors="replace")
             logger.info("[MinerU] extracted %d chars from %s", len(text), md_files[0])
-            return text
+
+            if not with_pages:
+                return text
+
+            pages = _extract_page_texts(zf, names, page_offset)
+            page_count = pages[-1]["page"] if pages else 0
+            return MinerUResult(text=text, pages=pages, page_count=page_count)
 
     except Exception as e:
         logger.error("[MinerU] download/extract failed: %s", e)
-        return ""
+        return empty
+
+
+def _extract_page_texts(
+    zf: zipfile.ZipFile,
+    names: list[str],
+    page_offset: int,
+) -> list[dict]:
+    """Read ``*_content_list.json`` and return per-page OCR text anchors.
+
+    MinerU's content list is a flat array of blocks carrying ``page_idx``.
+    Only text-bearing fields are kept — we do not download or reference
+    MinerU's own extracted images/tables.
+    """
+    candidates = [
+        n for n in names
+        if n.endswith(".json") and "content_list" in Path(n).name.lower()
+    ]
+    if not candidates:
+        logger.info("[MinerU] result has no content_list.json; page mapping unavailable")
+        return []
+
+    try:
+        raw = zf.read(candidates[0])
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception as e:
+        logger.warning("[MinerU] failed to parse %s: %s", candidates[0], e)
+        return []
+
+    if isinstance(data, dict):
+        data = data.get("content_list") or data.get("items") or []
+    if not isinstance(data, list):
+        return []
+
+    by_page: dict[int, list[str]] = {}
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        try:
+            page_idx = int(item.get("page_idx", 0))
+        except (TypeError, ValueError):
+            page_idx = 0
+        for piece in _content_item_texts(item):
+            by_page.setdefault(page_idx, []).append(piece)
+
+    pages = []
+    for page_idx in sorted(by_page):
+        page_text = "\n".join(by_page[page_idx]).strip()
+        if not page_text:
+            continue
+        pages.append({
+            "page": page_idx + 1 + page_offset,
+            "text": page_text,
+        })
+    return pages
+
+
+def _content_item_texts(item: dict) -> list[str]:
+    """Extract display text from one MinerU content-list block."""
+    pieces: list[str] = []
+
+    text = item.get("text")
+    if isinstance(text, str) and text.strip():
+        pieces.append(text.strip())
+
+    table_body = item.get("table_body")
+    if isinstance(table_body, str) and table_body.strip():
+        pieces.append(table_body.strip())
+
+    for key in ("image_caption", "table_caption", "image_footnote", "table_footnote"):
+        values = item.get(key)
+        if isinstance(values, list):
+            pieces.extend(str(v).strip() for v in values if str(v).strip())
+        elif isinstance(values, str) and values.strip():
+            pieces.append(values.strip())
+
+    return pieces
 
 
 # ===========================================================================

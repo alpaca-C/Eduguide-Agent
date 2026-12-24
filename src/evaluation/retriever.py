@@ -11,7 +11,15 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
+from ..knowledge.concept_index import ConceptIndex
+
 logger = logging.getLogger(__name__)
+
+
+# Strategies that end with a Cross-Encoder pass.  `full_shared` / `full_graph`
+# call the same candidate assembly the runtime fullsearch uses, so an eval win
+# transfers directly; `full` is kept unchanged for historical comparison.
+_CE_STRATEGIES = ("dense_ce", "full", "full_shared", "full_graph")
 
 
 class ProjectRetriever:
@@ -60,6 +68,10 @@ class ProjectRetriever:
         # Supplement: batch-rerank all queries in one Cross-Encoder pass
         if self.strategy == "supplement" and len(queries) > 1:
             return self._search_supplement_batch(queries, top_k)
+
+        # CE-based strategies: mini-batch CE (8 queries per batch) + cache dense
+        if self.strategy in _CE_STRATEGIES and len(queries) > 1:
+            return self._search_ce_minibatch(queries, top_k, batch_size=8)
 
         # Batch-optimize: if graph-dependent strategy with many queries,
         # pre-compute all concept scoring in one matrix operation.
@@ -113,6 +125,39 @@ class ProjectRetriever:
 
         if self.strategy == "graph":
             return self._search_graph(query, top_k)
+
+        if self.strategy == "dense_ce":
+            # Dense → Cross-Encoder rerank
+            candidates = self._vs._search_dense(query, top_k, filter_docs=f)
+            return self._ce_rerank(query, candidates, top_k)
+
+        if self.strategy == "full":
+            # Dense top-K + KG概念前缀 → CE rerank
+            candidates: list[dict] = []
+            seen: set[str] = set()
+            for item in self._vs._search_dense(query, top_k, filter_docs=f):
+                cid = item.get("chunk_id", "")
+                if cid and cid not in seen:
+                    seen.add(cid); candidates.append(item)
+            # Augment concept-related candidates with KG hints before CE
+            concept_hints = self._build_concept_chunk_hints(query)
+            self._apply_concept_hints(candidates, concept_hints)
+            try:
+                result = self._ce_rerank(query, candidates, top_k)
+            finally:
+                for item in candidates:
+                    item["text"] = (item.get("text") or "").split("]: ", 1)[-1]
+            return result
+
+        if self.strategy in ("full_shared", "full_graph"):
+            # Same assembly as rag_fullsearch: dense + sparse + hints (+ graph).
+            from src.tools.rag_search import assemble_full_candidates
+            candidates, _, _stats = assemble_full_candidates(
+                query, top_k, f, vs=self._vs, kg=self._kg,
+                embed_fn=self._vs._ef,
+                use_graph=(self.strategy == "full_graph"),
+            )
+            return self._ce_rerank(query, candidates, top_k)
 
         if self.strategy in ("hybrid", "adaptive"):
             return self._search_hybrid(query, top_k)
@@ -213,18 +258,237 @@ class ProjectRetriever:
             for ci, c in enumerate(all_concepts):
                 s = float(sims[ci])
                 if s > 0.1:
+                    # Primary chunk: full score
                     cid = c.source_chunk_id or f"kg:{c.id}"
-                    if s > scored.get(cid, 0):
+                    if cid and s > scored.get(cid, 0):
                         scored[cid] = s
                         seen[cid] = f"{c.name}: {(c.description or '')[:80]}"
+                    # Related chunks: half score (secondary mentions)
+                    if c.related_chunk_ids:
+                        for rid in c.related_chunk_ids.split(","):
+                            rid = rid.strip()
+                            if not rid or rid == cid:
+                                continue
+                            rs = s * 0.5
+                            if rs > scored.get(rid, 0):
+                                scored[rid] = rs
+                                seen[rid] = f"{c.name}: {(c.description or '')[:80]} [related]"
             # Keep top-k
             top = sorted(scored.items(), key=lambda x: x[1], reverse=True)[:top_k]
             self._graph_batch_scores[qid] = dict(top)
 
-    def _search_graph(self, query: str, top_k: int) -> list[dict]:
-        """KG search with semantic concept matching (embedding-based).
+    # Class-level dense cache: strategy_name → {qid: [candidates]}
+    _dense_cache: dict[str, dict[str, list[dict]]] = {}
 
-        If batch-precomputed scores are available, uses the per-query cache.
+    def _get_dense_candidates(self, queries: dict[str, str], top_k: int) -> dict[str, list[dict]]:
+        """Dense retrieval with class-level cache — computed once, reused across strategies."""
+        cache_key = f"dense_topk{top_k}"
+        if cache_key in self._dense_cache:
+            return self._dense_cache[cache_key]
+        f = self._filter_set
+        result = {}
+        for qid, query in queries.items():
+            candidates: list[dict] = []
+            seen: set[str] = set()
+            for item in self._vs._search_dense(query, top_k, filter_docs=f):
+                cid = item.get("chunk_id", "")
+                if cid and cid not in seen:
+                    seen.add(cid); candidates.append(item)
+            result[qid] = candidates
+        self._dense_cache[cache_key] = result
+        return result
+
+    def _search_ce_minibatch(self, queries: dict[str, str], top_k: int,
+                               batch_size: int = 16) -> dict[str, dict[str, float]]:
+        """Mini-batch CE: collect candidates → CE in batches of N queries → distribute."""
+        f = self._filter_set
+        shared = self.strategy in ("full_shared", "full_graph")
+        # Phase 1: collect candidates (dense from cache, sparse+graph per query)
+        dense_candidates = {} if shared else self._get_dense_candidates(queries, top_k)
+        qid_candidates: dict[str, list[dict]] = {}
+        qid_hints: dict[str, dict[str, str]] = {}
+        for qid, query in queries.items():
+            if shared:
+                from src.tools.rag_search import assemble_full_candidates
+                candidates, _, _stats = assemble_full_candidates(
+                    query, top_k, f, vs=self._vs, kg=self._kg,
+                    embed_fn=self._vs._ef,
+                    use_graph=(self.strategy == "full_graph"),
+                )
+                qid_candidates[qid] = candidates
+                continue
+            candidates = list(dense_candidates.get(qid, []))
+            seen = {c.get("chunk_id", "") for c in candidates}
+            if self.strategy == "full":
+                # Build concept hints and augment candidates before CE
+                hints = self._build_concept_chunk_hints(query)
+                qid_hints[qid] = hints
+                self._apply_concept_hints(candidates, hints)
+            qid_candidates[qid] = candidates
+
+        # Phase 2: CE in mini-batches (16 queries at a time)
+        from src.tools.rag_search import _get_reranker
+        model, tok = _get_reranker()
+        qids = list(queries.keys())
+        results: dict[str, dict[str, float]] = {}
+
+        n_batches = (len(qids) + batch_size - 1) // batch_size
+        logger.info("[CE minibatch] %d queries, %d batches of <=%d", len(qids), n_batches, batch_size)
+        for batch_start in range(0, len(qids), batch_size):
+            batch_num = batch_start // batch_size + 1
+            batch_qids = qids[batch_start:batch_start + batch_size]
+            logger.info("[CE minibatch] batch %d/%d (%d queries)", batch_num, n_batches, len(batch_qids))
+            # Collect all pairs for this mini-batch
+            batch_pairs: list[tuple[int, str, str, dict]] = []  # (q_idx, qid, query, candidate)
+            qi_map: dict[str, int] = {}
+            for qid in batch_qids:
+                qi_map[qid] = len(batch_pairs)
+                for c in qid_candidates[qid]:
+                    batch_pairs.append((len(batch_pairs), qid, queries[qid], c))
+
+            if model is not None and batch_pairs:
+                import torch
+                pairs = [(q, c.get("text", "")[:500]) for _, _, q, c in batch_pairs]
+                with torch.no_grad():
+                    inputs = tok(pairs, padding=True, truncation=True, max_length=512, return_tensors='pt')
+                    scores = model(**inputs, return_dict=True).logits.view(-1).tolist()
+                for i, s in enumerate(scores):
+                    batch_pairs[i][3]["ce_score"] = float(s)
+
+            # Distribute per query
+            from collections import defaultdict
+            batch_by_qid: dict[str, list[dict]] = defaultdict(list)
+            for _, qid, query, c in batch_pairs:
+                batch_by_qid[qid].append(c)
+
+            for qid, cs in batch_by_qid.items():
+                cs.sort(key=lambda x: x.get("ce_score", 0), reverse=True)
+                scored: dict[str, float] = {}
+                for rank, item in enumerate(cs[:top_k]):
+                    cid = item.get("chunk_id", "")
+                    if cid:
+                        scored[cid] = item.get("ce_score", float(1.0 / (60 + rank + 1)))
+                results[qid] = scored
+
+        return results
+
+    def _build_concept_chunk_hints(self, query: str) -> dict[str, str]:
+        """Build chunk_id → concept prefix for CE augmentation.
+
+        FAISS search top-3 concepts → map to source_chunk_id + related_chunk_ids.
+        Returns dict of chunk_id → prefix string like "相关知识点[...](关系): "
+        """
+        hints: dict[str, str] = {}
+        if self._kg is None:
+            return hints
+        try:
+            import numpy as np
+            if not ProjectRetriever._ensure_faiss_index(self._kg, self._vs._ef):
+                return hints
+
+            q_vec = np.array(self._vs._ef([query])).astype('float32')
+            q_norm = np.linalg.norm(q_vec)
+            if q_norm > 0:
+                q_vec = q_vec / q_norm
+            scores, indices = ProjectRetriever._faiss_index.search(q_vec, 3)
+            all_concepts = self._kg.get_all_concepts()
+            # Resolve by id, not by row position: the index may have been built
+            # before the KG gained concepts, and rows would then be misaligned.
+            concept_by_id = {c.id: c for c in all_concepts}
+
+            for idx, sim in zip(indices[0], scores[0]):
+                if sim <= 0.15 or idx < 0 or idx >= len(ProjectRetriever._faiss_concept_ids):
+                    continue
+                c = concept_by_id.get(ProjectRetriever._faiss_concept_ids[idx])
+                if c is None:
+                    continue
+
+                # Build relation snippet from 1-hop neighbors
+                rel_snip = ""
+                try:
+                    nb = self._kg.get_neighbors(c.id)[:3]
+                    if nb:
+                        rel_parts = [f"{n.get('relation_type','?')}→{n['concept_name']}" for n in nb]
+                        rel_snip = "(" + ", ".join(rel_parts) + ")"
+                except Exception:
+                    pass
+                prefix = f"相关知识点[{c.name}{rel_snip}]: "
+
+                # source_chunk_id
+                cid = c.source_chunk_id or f"kg:{c.id}"
+                if cid and cid not in hints:
+                    hints[cid] = prefix
+                # related_chunk_ids
+                if c.related_chunk_ids:
+                    for rid in c.related_chunk_ids.split(","):
+                        rid = rid.strip()
+                        if rid and rid not in hints:
+                            hints[rid] = prefix
+        except Exception:
+            pass
+        return hints
+
+    @staticmethod
+    def _apply_concept_hints(candidates: list[dict], hints: dict[str, str]):
+        """Prepend concept prefix to candidate text fields (mutates in-place)."""
+        for item in candidates:
+            cid = item.get("chunk_id", "")
+            prefix = hints.get(cid, "")
+            if prefix:
+                item["text"] = prefix + (item.get("text") or "")
+
+    def _ce_rerank(self, query: str, candidates: list[dict], top_k: int) -> list[dict]:
+        """Cross-Encoder rerank: score (query, text) pairs → top-k."""
+        if len(candidates) <= top_k:
+            return candidates
+        try:
+            from src.tools.rag_search import _get_reranker
+            model, tok = _get_reranker()
+            if model is None:
+                return candidates[:top_k]
+            import torch
+            pairs = [(query, c.get("text", "")[:500]) for c in candidates]
+            with torch.no_grad():
+                inputs = tok(pairs, padding=True, truncation=True, max_length=512, return_tensors='pt')
+                scores = model(**inputs, return_dict=True).logits.view(-1).tolist()
+            for i, s in enumerate(scores):
+                candidates[i]["ce_score"] = float(s)
+            candidates.sort(key=lambda x: x.get("ce_score", 0), reverse=True)
+        except Exception:
+            pass
+        return candidates[:top_k]
+
+    # ── FAISS index for concept semantic search (class-level cache) ────
+    _faiss_index = None          # faiss.IndexFlatIP
+    _faiss_concept_ids: list[str] = []  # aligned with index rows
+    _faiss_text_hash: str = ""   # detects concept changes → rebuild
+
+    @classmethod
+    def _ensure_faiss_index(cls, kg, embed_fn) -> bool:
+        """Ready the concept index used by the graph strategies.
+
+        Historical name: this used to build a faiss index, but faiss is not
+        installed here, so it returned False and both `_build_concept_chunk_hints`
+        and `_search_graph` silently produced nothing.  It delegates to the
+        dependency-free numpy ConceptIndex now.
+        """
+        idx = ConceptIndex.get(kg, embed_fn)
+        if idx is None:
+            cls._faiss_index = None
+            cls._faiss_concept_ids = []
+            cls._faiss_text_hash = ""
+            return False
+        cls._faiss_index = idx
+        cls._faiss_concept_ids = idx.concept_ids
+        cls._faiss_text_hash = idx.text_hash
+        return True
+
+    def _search_graph(self, query: str, top_k: int) -> list[dict]:
+        """KG semantic search: FAISS concept lookup → concept → chunks.
+
+        Encodes query with Qwen3-Embedding, searches FAISS index for top-5
+        semantically similar concepts, then maps each concept to its
+        source_chunk_id (full score) and related_chunk_ids (score × 0.5).
         """
         self._ensure_init()
 
@@ -239,210 +503,66 @@ class ProjectRetriever:
         try:
             import numpy as np
 
-            scored: dict[str, float] = {}  # chunk_id -> score
-            seen: dict[str, dict] = {}     # chunk_id -> best concept info
+            # ① Ensure FAISS index is ready
+            if not ProjectRetriever._ensure_faiss_index(self._kg, self._vs._ef):
+                return []
 
+            # ② Encode query → normalize
+            q_vec = np.array(self._vs._ef([query])).astype('float32')
+            q_norm = np.linalg.norm(q_vec)
+            if q_norm > 0:
+                q_vec = q_vec / q_norm
+
+            # ③ FAISS search → top-5 concepts
+            scores, indices = ProjectRetriever._faiss_index.search(q_vec, 5)
+
+            # ④ Concepts → chunks
             all_concepts = self._kg.get_all_concepts()
+            scored: dict[str, float] = {}
+            concept_by_id = {c.id: c for c in all_concepts}
 
-            # Build concept documents: name + description
-            concept_texts = [f"{c.name or ''}: {c.description or ''}" for c in all_concepts]
-            text_hash = hash(tuple(concept_texts))
+            MIN_SIM = 0.1
+            for idx, sim in zip(indices[0], scores[0]):
+                if sim <= MIN_SIM or idx < 0 or idx >= len(ProjectRetriever._faiss_concept_ids):
+                    continue
+                c = concept_by_id.get(ProjectRetriever._faiss_concept_ids[idx])
+                if c is None:
+                    continue
+                # source_chunk_id → full score
+                cid = c.source_chunk_id or f"kg:{c.id}"
+                if cid:
+                    scored[cid] = max(scored.get(cid, 0), float(sim))
+                # related_chunk_ids → score × 0.5
+                if c.related_chunk_ids:
+                    for rid in c.related_chunk_ids.split(","):
+                        rid = rid.strip()
+                        if rid:
+                            scored[rid] = max(scored.get(rid, 0), float(sim) * 0.5)
 
-            # Class-level cache: share embeddings across all retriever instances
-            if not hasattr(ProjectRetriever, '_concept_cache'):
-                ProjectRetriever._concept_cache = {}
-            cache = ProjectRetriever._concept_cache
-
-            if text_hash not in cache:
-                logger.info("[graph] encoding %d concepts for semantic search", len(concept_texts))
-                emb = np.array(self._vs._ef(concept_texts))
-                norms = np.linalg.norm(emb, axis=1, keepdims=True)
-                norms[norms == 0] = 1
-                cache[text_hash] = emb / norms
-            self._concept_embeddings = cache[text_hash]
-
-            # Encode query
-            q_vec = np.array(self._vs._ef([query]))
-            q_vec = q_vec / np.linalg.norm(q_vec)
-
-            # Cosine similarity → scores
-            similarities = np.dot(self._concept_embeddings, q_vec.T).flatten()
-
-            # Map concept scores to chunk scores
-            concept_scores: list[tuple] = []  # (concept, score)
-            for i, c in enumerate(all_concepts):
-                sim = float(similarities[i])
-                if sim > 0.1:  # minimum similarity threshold
-                    cid = c.source_chunk_id or f"kg:{c.id}"
-                    if sim > scored.get(cid, 0):
-                        scored[cid] = sim
-                        seen[cid] = {
-                            "chunk_id": cid,
-                            "text": f"{c.name}: {(c.description or '')[:100]}",
-                        }
-                    concept_scores.append((c, sim))
-
-            # Sort concepts by similarity for GraphRAG traversal
-            concept_scores.sort(key=lambda x: x[1], reverse=True)
-
-            # ── 1:N concept-chunk mapping via related_chunk_ids ──
-            # Concepts extracted with related_fragments point to multiple chunks.
-            # Add those related chunks with the concept's embedding score × 0.5.
-            for c in concept_scores[:15]:  # top-15 concepts only
-                concept, score = c
-                related = (concept.related_chunk_ids or "").split(",")
-                for rcid in related:
-                    rcid = rcid.strip()
-                    if rcid and rcid not in scored:
-                        scored[rcid] = score * 0.5
-                        seen[rcid] = {
-                            "chunk_id": rcid,
-                            "text": f"related: {concept.name}",
-                        }
-
-            # ── Cross-chapter expansion ──
-            # Use class-level name→concepts lookup (shared across instances).
-            if not hasattr(ProjectRetriever, '_global_name_index'):
-                ProjectRetriever._global_name_index = {}
-                for c in all_concepts:
-                    ProjectRetriever._global_name_index.setdefault(c.name, []).append(c)
-            self._name_index = ProjectRetriever._global_name_index
-
-            top_ids = {c.id for c, _s in concept_scores[:5]}
-            for c, _s in concept_scores[:5]:
-                for sibling in self._name_index.get(c.name, []):
-                    if sibling.id in top_ids:
-                        continue  # skip self-matches
-                    cid = sibling.source_chunk_id or f"kg:{sibling.id}"
-                    if cid and cid not in scored:
-                        scored[cid] = 0.3
-                        seen[cid] = {
-                            "chunk_id": cid,
-                            "text": f"cross-chapter: {sibling.name}",
-                        }
-
-            # ── Community-aware expansion (Microsoft GraphRAG Leiden clustering) ──
-            # Concepts in the same Leiden community share a semantic topic.
-            # "数据库" and "数据独立性" may not be directly connected by an edge,
-            # but they belong to the same community → retrieve all their chunks.
-            #
-            # Tier 1 (direct match): embedding similarity  — done above
-            # Tier 2 (community): same-community concepts → score × 0.6
-            # Tier 3 (1-hop neighbors): score × 0.4
-            # Tier 4 (2-hop): flat 0.12
-
-            # Lazy-build Leiden communities (class-level cache, shared across instances)
-            if not hasattr(ProjectRetriever, '_global_communities'):
-                ProjectRetriever._global_communities = None
-            if ProjectRetriever._global_communities is not None:
-                self._concept_community, self._communities = ProjectRetriever._global_communities
-            if not hasattr(self, '_communities') or not self._communities:
-                self._concept_community = {}  # concept_id → community_id
-                self._communities = {}        # community_id → [concept_ids]
+                # Neighbor concepts → chunks (score × 0.3 decay)
+                NEIGHBOR_DECAY = 0.3
                 try:
-                    import networkx as nx
-                    G = nx.Graph()
-                    for c in all_concepts:
-                        G.add_node(c.id)
-                    for c in all_concepts:
-                        try:
-                            for n in self._kg.get_neighbors(c.id):
-                                G.add_edge(c.id, n["concept_id"])
-                        except Exception:
-                            pass
-                    if G.number_of_edges() > 0:
-                        import leidenalg as la
-                        import igraph as ig
-                        # Convert networkx → igraph for leiden
-                        ig_g = ig.Graph.TupleList(G.edges(), directed=False)
-                        partition = la.find_partition(ig_g, la.ModularityVertexPartition)
-                        for community_id, node_ids in enumerate(partition):
-                            for nid in node_ids:
-                                concept_id = ig_g.vs[nid]["name"]
-                                self._concept_community[concept_id] = community_id
-                                if community_id not in self._communities:
-                                    self._communities[community_id] = []
-                                self._communities[community_id].append(concept_id)
-                        ProjectRetriever._global_communities = (dict(self._concept_community), dict(self._communities))
-                        ProjectRetriever._save_cache('leiden_communities', ProjectRetriever._global_communities)
-                        logger.info("[graph] Leiden: %d communities from %d nodes, %d edges",
-                                     len(self._communities), G.number_of_nodes(), G.number_of_edges())
-                except Exception as e:
-                    logger.warning("[graph] Leiden clustering failed: %s — skipping community expansion", e)
-                    self._concept_community = {}
-                    self._communities = {}
-
-            top_matched = concept_scores[:8]
-            visited_concepts: set[str] = {c.id for c, _ in top_matched}
-
-            # Tier 2: same-community concepts
-            if self._concept_community:
-                seen_communities: set[int] = set()
-                for c, base_score in top_matched:
-                    comm_id = self._concept_community.get(c.id)
-                    if comm_id is not None and comm_id not in seen_communities:
-                        seen_communities.add(comm_id)
-                        for sibling_id in self._communities.get(comm_id, [])[:10]:
-                            if sibling_id in visited_concepts:
-                                continue
-                            visited_concepts.add(sibling_id)
-                            sc = self._kg.get_concept(sibling_id)
-                            if sc and sc.source_chunk_id:
-                                cid = sc.source_chunk_id
-                                if cid not in scored:
-                                    scored[cid] = base_score * 0.6
-                                    seen[cid] = {
-                                        "chunk_id": cid,
-                                        "text": f"{sc.name} (same community as {c.name})",
-                                    }
-
-            # Tier 3: 1-hop neighbors
-            for c, base_score in top_matched:
-                try:
-                    for n in self._kg.get_neighbors(c.id)[:5]:
-                        if n["concept_id"] in visited_concepts:
+                    for nb in self._kg.get_neighbors(c.id)[:5]:
+                        nc = concept_by_id.get(nb["concept_id"])
+                        if nc is None:
                             continue
-                        visited_concepts.add(n["concept_id"])
-                        nc = self._kg.get_concept(n["concept_id"])
-                        if nc and nc.source_chunk_id:
-                            cid = nc.source_chunk_id
-                            if cid not in scored:
-                                scored[cid] = base_score * 0.4
-                                seen[cid] = {
-                                    "chunk_id": cid,
-                                    "text": f"{nc.name} ({n.get('relation_type','?')}→{c.name})",
-                                }
+                        nc_score = float(sim) * NEIGHBOR_DECAY
+                        ncid = nc.source_chunk_id or f"kg:{nc.id}"
+                        if ncid:
+                            scored[ncid] = max(scored.get(ncid, 0), nc_score)
+                        if nc.related_chunk_ids:
+                            for rid in nc.related_chunk_ids.split(","):
+                                rid = rid.strip()
+                                if rid:
+                                    scored[rid] = max(scored.get(rid, 0), nc_score * 0.5)
                 except Exception:
-                    pass
+                    pass  # neighbor traversal failure → skip this concept's neighbors
 
-            # Tier 4: 2-hop
-            hop1_ids = list(visited_concepts - {c.id for c, _ in top_matched})
-            for hid in hop1_ids[:5]:
-                try:
-                    for n in self._kg.get_neighbors(hid)[:3]:
-                        if n["concept_id"] in visited_concepts:
-                            continue
-                        visited_concepts.add(n["concept_id"])
-                        nc = self._kg.get_concept(n["concept_id"])
-                        if nc and nc.source_chunk_id:
-                            cid = nc.source_chunk_id
-                            if cid not in scored:
-                                scored[cid] = 0.12
-                                seen[cid] = {
-                                    "chunk_id": cid,
-                                    "text": f"{nc.name} ({n.get('relation_type','?')}→2hop)",
-                                }
-                except Exception:
-                    pass
-
-            # Sort by score, return top_k
+            # ⑤ Sort by score, return top_k
             items = []
-            for cid, score in sorted(scored.items(), key=lambda x: x[1], reverse=True):
-                item = dict(seen[cid])
-                item["score"] = score
-                items.append(item)
-
-            return items[:top_k]
+            for cid, score in sorted(scored.items(), key=lambda x: x[1], reverse=True)[:top_k]:
+                items.append({"chunk_id": cid, "score": score, "text": ""})
+            return items
         except Exception as e:
             logger.warning("Graph search failed: %s", e)
             return []

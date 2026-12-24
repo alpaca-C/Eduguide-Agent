@@ -86,11 +86,18 @@ class RetrievalEvaluator:
             for qid in queries
         }
 
+        # Grades must use the same normalized ids as the retrieved lists,
+        # otherwise NDCG silently scores zero for suffixed chunks.
+        normalized_qrels = {
+            qid: {_norm_id(doc_id): grade for doc_id, grade in grades.items()}
+            for qid, grades in qrels.items()
+        }
+
         metrics = compute_all_metrics(
             queries=relevant_docs,
             retrieved=retrieved_ranked,
             k_values=(1, 5, 10),
-            relevance_grades=qrels,
+            relevance_grades=normalized_qrels,
         )
 
         metrics["search_time_s"] = round(elapsed, 1)
@@ -175,8 +182,9 @@ class RetrievalEvaluator:
             "search_time_s",
         ]
 
-        # Build table
-        strategies = list(comparison.keys())
+        # Build table. Keys starting with "_" carry metadata (label hygiene,
+        # index identity) rather than metrics.
+        strategies = [s for s in comparison.keys() if not s.startswith("_")]
         header = f"{'Metric':<20}"
         for s in strategies:
             header += f" {s:>12}"

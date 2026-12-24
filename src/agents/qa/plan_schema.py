@@ -11,7 +11,12 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 
-VALID_TOOLS = {"rag_search", "web_search", "mineru_ocr"}
+# rag_search/rag_fullsearch are accepted for backward compatibility, but the
+# Planner prompt only offers the strategy entry (rag_skill).
+VALID_TOOLS = {
+    "rag_skill", "rag_search", "rag_fullsearch",
+    "web_search", "mineru_ocr", "chapter_overview",
+}
 
 
 class SubQuestion(BaseModel):
@@ -20,7 +25,7 @@ class SubQuestion(BaseModel):
     question: str = Field(..., min_length=1, description="子问题描述")
     keywords: list[str] = Field(default_factory=list, description="搜索关键词")
     target_doc: str = Field(default="", description="建议搜索的教材名")
-    tool: str = Field(default="rag_search", description="使用的工具名")
+    tool: str = Field(default="rag_skill", description="使用的工具名")
     depends_on: list[int] = Field(default_factory=list, description="依赖的子问题 ID")
 
 
@@ -43,6 +48,6 @@ class PlanOutput(BaseModel):
         for sq in self.sub_questions:
             d = sq.model_dump()
             if d["tool"] not in VALID_TOOLS:
-                d["tool"] = "rag_search"  # safe default
+                d["tool"] = "rag_skill"  # safe default
             valid.append(d)
         return valid

@@ -10,7 +10,8 @@ from unittest.mock import MagicMock, patch
 
 # ── Helpers to build mock hybrid results ─────────────────────────
 
-def _mock_vs_dense(query: str, top_k: int, filter_docs=None) -> list[dict]:
+def _mock_vs_dense(query: str, top_k: int, filter_docs=None,
+                   owner_id: str = "") -> list[dict]:
     return [
         {"chunk_id": "chunk_1", "text": "库仑定律：两点电荷间的作用力与电荷量的乘积成正比，与距离的平方成反比。",
          "doc_filename": "电磁学.pdf", "chapter_title": "第一章 静电场", "source": "dense"},
@@ -19,7 +20,8 @@ def _mock_vs_dense(query: str, top_k: int, filter_docs=None) -> list[dict]:
     ]
 
 
-def _mock_vs_sparse(query: str, top_k: int, filter_docs=None) -> list[dict]:
+def _mock_vs_sparse(query: str, top_k: int, filter_docs=None,
+                    owner_id: str = "") -> list[dict]:
     return [
         {"chunk_id": "chunk_3", "text": "库仑定律的数学表达式为 F = k·q₁q₂/r²。",
          "doc_filename": "电磁学.pdf", "chapter_title": "第一章 静电场", "source": "sparse"},
@@ -28,7 +30,7 @@ def _mock_vs_sparse(query: str, top_k: int, filter_docs=None) -> list[dict]:
     ]
 
 
-def _mock_kg_concepts(query: str, limit: int) -> list:
+def _mock_kg_concepts(query: str, limit: int, owner_id: str = "") -> list:
     """Return mock ConceptNode list."""
     from src.knowledge.graph import ConceptNode
     return [
@@ -37,7 +39,7 @@ def _mock_kg_concepts(query: str, limit: int) -> list:
     ]
 
 
-def _mock_kg_neighbors(concept_id: str) -> list[dict]:
+def _mock_kg_neighbors(concept_id: str, owner_id: str = "") -> list[dict]:
     return [
         {"concept_name": "电场强度", "relation_type": "related_to",
          "concept_id": "c2", "description": "单位正电荷受力", "category": "definition",
@@ -55,22 +57,22 @@ class TestRAGSearchIntegration:
         mock_vs = MagicMock()
         # search_hybrid + search (legacy compat)
         mock_vs.search_hybrid.side_effect = (
-            lambda query, top_k=5, filter_docs=None: {
+            lambda query, top_k=5, filter_docs=None, owner_id="": {
                 "dense": _mock_vs_dense(query, top_k, filter_docs),
                 "sparse": _mock_vs_sparse(query, top_k, filter_docs),
             }
         )
         mock_vs.search.side_effect = (
-            lambda query, top_k=5, filter_docs=None:
+            lambda query, top_k=5, filter_docs=None, owner_id="":
                 _mock_vs_dense(query, top_k, filter_docs)
         )
         # _search_dense + _search_sparse (new code calls these directly)
         mock_vs._search_dense.side_effect = (
-            lambda query, top_k=20, filter_docs=None:
+            lambda query, top_k=20, filter_docs=None, owner_id="":
                 _mock_vs_dense(query, top_k, filter_docs)
         )
         mock_vs._search_sparse.side_effect = (
-            lambda query, top_k=10, filter_docs=None:
+            lambda query, top_k=10, filter_docs=None, owner_id="":
                 _mock_vs_sparse(query, top_k, filter_docs)
         )
         mock_vs.get_doc_names.return_value = ["电磁学.pdf", "量子力学.pdf"]
@@ -78,7 +80,7 @@ class TestRAGSearchIntegration:
         mock_kg = MagicMock()
         mock_kg.search_concepts.side_effect = _mock_kg_concepts
         mock_kg.search_concepts_by_docs.side_effect = (
-            lambda query, docs, limit: _mock_kg_concepts(query, limit)
+            lambda query, docs, limit, owner_id="": _mock_kg_concepts(query, limit)
         )
         mock_kg.get_neighbors.side_effect = _mock_kg_neighbors
         mock_kg.get_doc_names.return_value = ["电磁学.pdf"]
@@ -101,8 +103,8 @@ class TestRAGSearchIntegration:
         rs._memory_manager = orig_mm
 
     @pytest.mark.asyncio
-    async def test_default_search_uses_dense_with_ce(self):
-        """Default rag_search: Dense + Cross-Encoder only (no sparse/graph)."""
+    async def test_default_search_uses_dense_without_ce(self):
+        """Default rag_search: Dense only — no sparse, graph, or reranker."""
         state = self._setup_mock_backends()  # (orig_vs, orig_kg, orig_mm)
         try:
             from src.tools.rag_search import rag_search
@@ -113,7 +115,8 @@ class TestRAGSearchIntegration:
             assert "本地文档检索结果" in result.content
             assert result.metadata["total_fused"] >= 1
             assert result.metadata["chunks_found"] > 0
-            assert result.metadata["ce_reranked"] is True
+            assert result.metadata["ce_reranked"] is False
+            assert result.metadata["candidate_sources"].get("sparse") is None
         finally:
             self._teardown_mock_backends(state)
 

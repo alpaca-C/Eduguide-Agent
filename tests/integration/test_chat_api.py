@@ -138,6 +138,101 @@ class TestChatEndpoint:
         skill_input = call_args[0][0]  # first positional arg
         assert skill_input.params["doc_filter"] == {"ml_book.pdf", "dl_book.pdf"}
 
+    def test_done_event_reports_books_used(self, chat_client):
+        from unittest.mock import patch
+
+        result = _mock_supervisor_result()
+        result.books_used = ["电磁学.pdf", "数据库系统概论.pdf"]
+        mock_sup = MagicMock()
+        mock_sup.run = AsyncMock(return_value=result)
+        mock_sup._memory = MagicMock()
+        mock_sup._memory.short_term = MagicMock()
+
+        with patch("src.api.router_chat.supervisor", mock_sup):
+            resp = chat_client.post("/api/chat", json={"question": "比较两本书"})
+            events = _parse_sse_events(resp)
+
+        done = next(e for e in events if e["type"] == "done")
+        assert done["books_used"] == ["电磁学.pdf", "数据库系统概论.pdf"]
+
+    def test_vague_book_reference_asks_for_scope(self, chat_client, monkeypatch):
+        import src.api.router_chat as rc
+
+        monkeypatch.setattr(
+            rc, "build_doc_catalog",
+            lambda owner_id="": ["电磁学.pdf", "数据库系统概论.pdf"],
+        )
+
+        resp = chat_client.post("/api/chat", json={
+            "question": "比较一下这两本书的索引设计",
+        })
+        events = _parse_sse_events(resp)
+
+        evt = next(e for e in events if e["type"] == "doc_scope_required")
+        assert evt["candidates"] == ["电磁学.pdf", "数据库系统概论.pdf"]
+        assert evt["allow_multiple"] is True
+        assert not any(e["type"] == "reply_start" for e in events)
+
+    def test_named_books_do_not_trigger_clarification(self, chat_client, monkeypatch):
+        import src.api.router_chat as rc
+
+        monkeypatch.setattr(
+            rc, "build_doc_catalog",
+            lambda owner_id="": ["电磁学.pdf", "数据库系统概论.pdf"],
+        )
+
+        resp = chat_client.post("/api/chat", json={
+            "question": "比较电磁学和数据库系统概论的索引设计",
+        })
+        events = _parse_sse_events(resp)
+
+        assert not any(e["type"] == "doc_scope_required" for e in events)
+        assert any(e["type"] == "done" for e in events)
+
+    def test_skip_flag_bypasses_clarification(self, chat_client, monkeypatch):
+        import src.api.router_chat as rc
+
+        monkeypatch.setattr(
+            rc, "build_doc_catalog",
+            lambda owner_id="": ["电磁学.pdf", "数据库系统概论.pdf"],
+        )
+
+        resp = chat_client.post("/api/chat", json={
+            "question": "比较一下这两本书的索引设计",
+            "skip_doc_clarification": True,
+        })
+        events = _parse_sse_events(resp)
+
+        assert not any(e["type"] == "doc_scope_required" for e in events)
+        assert any(e["type"] == "done" for e in events)
+
+    def test_explicit_doc_filter_skips_clarification(self, chat_client, monkeypatch):
+        import src.api.router_chat as rc
+
+        monkeypatch.setattr(
+            rc, "build_doc_catalog",
+            lambda owner_id="": ["电磁学.pdf", "数据库系统概论.pdf"],
+        )
+
+        resp = chat_client.post("/api/chat", json={
+            "question": "比较一下这两本书的索引设计",
+            "doc_filter": ["电磁学.pdf"],
+        })
+        events = _parse_sse_events(resp)
+
+        assert not any(e["type"] == "doc_scope_required" for e in events)
+
+    def test_catalog_endpoint_lists_indexed_docs(self, chat_client, monkeypatch):
+        monkeypatch.setattr(
+            "src.tools.doc_scope.build_doc_catalog",
+            lambda owner_id="": ["电磁学.pdf", "数据库系统概论.pdf"],
+        )
+
+        resp = chat_client.get("/api/knowledge/catalog")
+
+        assert resp.status_code == 200
+        assert resp.json()["documents"] == ["电磁学.pdf", "数据库系统概论.pdf"]
+
     def test_chat_handles_qa_failure_gracefully(self, mock_deps):
         """When Supervisor raises, the endpoint should still stream an error."""
         mock_sup = MagicMock()

@@ -11,6 +11,7 @@ from typing import Any
 from langchain_openai import ChatOpenAI
 
 from ..config import Configuration
+from ..harness import BudgetExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +117,10 @@ class BaseAgent(ABC):
                 # ── After-LLM hook ──
                 await self._fire_after_llm(agent_name, model, len(messages), response)
                 return response
+            except BudgetExceeded:
+                # Never retry a request whose budget is spent: every attempt
+                # would fail the same way and sleep between them.
+                raise
             except Exception as e:
                 last_error = e
                 if attempt < max_retries:
@@ -141,6 +146,8 @@ class BaseAgent(ABC):
                     message_count=msg_count,
                 )
                 await manager.fire_before_llm(ctx)
+        except BudgetExceeded:
+            raise  # Budget enforcement is not a hook failure
         except Exception:
             pass  # Hook failure must not break the LLM call
 

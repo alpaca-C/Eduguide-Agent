@@ -7,22 +7,34 @@ from unittest.mock import AsyncMock, MagicMock, patch
 # Canned responses matching the extractor's JSON format
 # ---------------------------------------------------------------------------
 
+# Quotes must appear verbatim in tests/fixtures/sample.txt — the extractor
+# drops any concept or relation it cannot locate in the corpus.
 EXTRACTION_RESPONSE = json.dumps({
-    "concepts": [
-        {"name": "Python", "description": "解释型面向对象高级编程语言", "category": "concept"},
-        {"name": "变量", "description": "Python中不需要声明类型的数据容器", "category": "concept"},
-        {"name": "缩进", "description": "Python语法的核心，表示代码块的层级关系", "category": "concept"},
-        {"name": "机器学习", "description": "通过数据和算法让计算机从经验中学习的AI分支", "category": "concept"},
-        {"name": "监督学习", "description": "使用标注数据进行训练的机器学习方法", "category": "method"},
-        {"name": "深度学习", "description": "使用多层神经网络进行特征提取的机器学习子领域", "category": "method"},
-        {"name": "神经网络", "description": "深度学习的核心组件", "category": "concept"},
+    "cs": [
+        {"n": "Python", "d": "解释型面向对象高级编程语言", "c": "concept", "f": 0,
+         "q": "Python是一种解释型、面向对象的高级编程语言"},
+        {"n": "变量", "d": "Python中不需要声明类型的数据容器", "c": "concept", "f": 0,
+         "q": "Python中的变量不需要声明类型"},
+        {"n": "缩进", "d": "Python语法的核心，表示代码块的层级关系", "c": "concept", "f": 0,
+         "q": "缩进是Python语法的核心，表示代码块的层级关系"},
+        {"n": "机器学习", "d": "通过数据和算法让计算机从经验中学习的AI分支", "c": "concept", "f": 0,
+         "q": "机器学习是人工智能的一个分支，通过数据和算法让计算机从经验中学习"},
+        {"n": "监督学习", "d": "使用标注数据进行训练的机器学习方法", "c": "method", "f": 0,
+         "q": "监督学习使用标注数据进行训练"},
+        {"n": "深度学习", "d": "使用多层神经网络进行特征提取的机器学习子领域", "c": "method", "f": 0,
+         "q": "深度学习是机器学习的一个子领域，使用多层神经网络进行特征提取"},
+        {"n": "神经网络", "d": "深度学习的核心组件", "c": "concept", "f": 0,
+         "q": "使用多层神经网络进行特征提取"},
     ],
-    "relations": [
-        {"source": "Python", "target": "变量", "relation_type": "part_of", "description": "Python包含变量的概念"},
-        {"source": "Python", "target": "缩进", "relation_type": "part_of", "description": "Python使用缩进定义代码块"},
-        {"source": "机器学习", "target": "监督学习", "relation_type": "part_of", "description": "监督学习是机器学习的一种方法"},
-        {"source": "机器学习", "target": "深度学习", "relation_type": "part_of", "description": "深度学习是机器学习的子领域"},
-        {"source": "深度学习", "target": "神经网络", "relation_type": "part_of", "description": "深度学习使用神经网络"},
+    "rs": [
+        {"s": "缩进", "t": "Python", "y": "part_of",
+         "q": "缩进是Python语法的核心，表示代码块的层级关系"},
+        {"s": "监督学习", "t": "机器学习", "y": "part_of",
+         "q": "监督学习使用标注数据进行训练"},
+        {"s": "深度学习", "t": "机器学习", "y": "part_of",
+         "q": "深度学习是机器学习的一个子领域，使用多层神经网络进行特征提取"},
+        {"s": "神经网络", "t": "深度学习", "y": "used_in",
+         "q": "使用多层神经网络进行特征提取"},
     ]
 }, ensure_ascii=False)
 

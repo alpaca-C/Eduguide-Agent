@@ -38,6 +38,9 @@ class SystemPolicySource(Source):
         super().__init__(priority=2)
 
     async def fetch(self, question: str, session_id: str, **runtime) -> list[Fragment]:
+        # No per-round status fragment: GSSC is built once per request, so a
+        # "current round" line would be stale for Planner/Reflector in later
+        # rounds. Those agents get round/feedback through their own prompts.
         return [
             Fragment(
                 source="system_policy",
@@ -49,15 +52,6 @@ class SystemPolicySource(Source):
                 ),
                 priority=self.priority,
                 metadata={"type": "role"},
-            ),
-            Fragment(
-                source="system_policy",
-                content=(
-                    "本轮难度: {difficulty}。当前第 {current_round} 轮。"
-                    .format(**runtime) if runtime else ""
-                ),
-                priority=1,
-                metadata={"type": "status"},
             ),
         ]
 
@@ -89,22 +83,32 @@ class ConversationSource(Source):
         self._mm = memory_manager
 
     async def fetch(self, question: str, session_id: str, **runtime) -> list[Fragment]:
-        if not session_id:
-            return []
-        try:
-            history = self._mm.short_term.get_history(session_id)
-            ctx = self._mm.short_term.build_context(history)
-            if not ctx.strip():
+        # Prefer the already-recalled MemoryContext (MemoryManager.recall()
+        # ran in Supervisor) so one request does not re-read SQLite history.
+        mem_ctx = runtime.get("memory_context")
+        ctx = ""
+        message_count = 0
+        if mem_ctx is not None:
+            ctx = getattr(mem_ctx, "history_context", "") or ""
+            message_count = len(getattr(mem_ctx, "chat_history", []) or [])
+
+        if not ctx.strip() and session_id:
+            try:
+                history = self._mm.short_term.get_history(session_id)
+                ctx = self._mm.short_term.build_context(history)
+                message_count = len(history)
+            except Exception as e:
+                logger.warning("ConversationSource failed: %s", e)
                 return []
-            return [Fragment(
-                source="conversation",
-                content=ctx,
-                priority=self.priority,
-                metadata={"message_count": len(history), "timestamp": time.time()},
-            )]
-        except Exception as e:
-            logger.warning("ConversationSource failed: %s", e)
+
+        if not ctx.strip():
             return []
+        return [Fragment(
+            source="conversation",
+            content=ctx,
+            priority=self.priority,
+            metadata={"message_count": message_count, "timestamp": time.time()},
+        )]
 
 
 class EpisodicSource(Source):
@@ -132,87 +136,29 @@ class EpisodicSource(Source):
 
         fragments = []
         for ep in episodes:
-            parts = [f"历史经验: {ep.task_goal}"]
-            if ep.observations:
-                parts.append(f"观察: {'; '.join(ep.observations[:3])}")
-            # Prefer structured lesson field (new), fall back to reflection dict (legacy)
-            lesson = getattr(ep, 'lesson', '') or ep.reflection.get("lesson", "")
-            if lesson:
-                parts.append(f"教训: {lesson}")
-            # Include corrected_behavior if available
-            corrected = getattr(ep, 'corrected_behavior', '')
-            if corrected:
-                parts.append(f"改进方向: {corrected}")
-            # Include good_pattern (positive reinforcement)
-            good = getattr(ep, 'good_pattern', '')
-            if good:
-                parts.append(f"正面经验: {good}")
+            # Build a structured, agent-actionable State block
+            parts = [f"历史经验: {ep.question}"]
+            if ep.sub_questions:
+                parts.append(f"子问题分解: {' | '.join(ep.sub_questions[:5])}")
+            if ep.keywords:
+                parts.append(f"搜索词: {', '.join(ep.keywords[:5])}")
+            if ep.rounds:
+                parts.append(f"消耗轮数: {ep.rounds}")
+            if ep.insight:
+                parts.append(f"教训: {ep.insight}")
+            if ep.fix:
+                parts.append(f"修复方向: {ep.fix}")
             fragments.append(Fragment(
                 source="episodic",
                 content="\n".join(parts),
                 priority=self.priority,
                 metadata={
                     "episode_id": ep.id,
-                    "task_type": ep.task_type,
-                    "failure_stage": getattr(ep, 'failure_stage', ''),
+                    "route": ep.route,
+                    "insufficiency_type": ep.insufficiency_type,
                     "timestamp": ep.created_at,
                 },
             ))
-        return fragments
-
-
-class SearchResultSource(Source):
-    """Search results from the current round's Executor output."""
-
-    def __init__(self):
-        super().__init__(priority=1)
-
-    async def fetch(self, question: str, session_id: str, **runtime) -> list[Fragment]:
-        search_results = runtime.get("search_results") or []
-        if not search_results:
-            return []
-
-        fragments = []
-        for sr in search_results:
-            # sr is a sub-result dict: {id, question, results: [ToolResult, ...]}
-            sub_q = sr.get("question", "")
-            results = sr.get("results", [])
-            for r in results:
-                content = getattr(r, "content", str(r))
-                if not content.strip():
-                    continue
-                fragments.append(Fragment(
-                    source="search_result",
-                    content=f"[子问题: {sub_q}]\n{content[:800]}",
-                    priority=self.priority,
-                    metadata={
-                        "sub_id": sr.get("id"),
-                        "tool": getattr(r, "tool_name", ""),
-                    },
-                ))
-        return fragments
-
-
-class KGConceptSource(Source):
-    """Knowledge graph concepts found during search."""
-
-    def __init__(self):
-        super().__init__(priority=0)
-
-    async def fetch(self, question: str, session_id: str, **runtime) -> list[Fragment]:
-        search_results = runtime.get("search_results") or []
-        fragments = []
-        for sr in search_results:
-            for r in sr.get("results", []):
-                meta = getattr(r, "metadata", {}) or {}
-                concepts = meta.get("concepts_found", 0)
-                if concepts:
-                    fragments.append(Fragment(
-                        source="kg_concept",
-                        content=f"知识图谱: 找到 {concepts} 个相关概念",
-                        priority=0,
-                        metadata={"sub_id": sr.get("id")},
-                    ))
         return fragments
 
 
@@ -224,57 +170,20 @@ class ToolSource(Source):
         self._tools = tool_registry
 
     async def fetch(self, question: str, session_id: str, **runtime) -> list[Fragment]:
-        if not self._tools:
+        visible = [
+            (name, info) for name, info in self._tools.items()
+            if info.get("llm_visible", True)
+        ]
+        if not visible:
             return []
         lines = ["可用工具:"]
-        for name, info in self._tools.items():
+        for name, info in visible:
             lines.append(f"- {name}: {info.get('description', '无描述')}")
         return [Fragment(
             source="tool",
             content="\n".join(lines),
             priority=0,
-            metadata={"tool_count": len(self._tools)},
-        )]
-
-
-class PlannerOutputSource(Source):
-    """Planner's sub-question plan — context for Solver and Reflector."""
-
-    def __init__(self):
-        super().__init__(priority=1)
-
-    async def fetch(self, question: str, session_id: str, **runtime) -> list[Fragment]:
-        plan = runtime.get("planner_output") or []
-        if not plan:
-            return []
-        lines = ["当前计划的子问题:"]
-        for s in plan:
-            tool = s.get("tool", "rag_search")
-            lines.append(f"- {s.get('id')}. {s.get('question')} (工具: {tool})")
-        return [Fragment(
-            source="search_result",
-            content="\n".join(lines),
-            priority=self.priority,
-            metadata={"sub_question_count": len(plan)},
-        )]
-
-
-class ReflectorTargetSource(Source):
-    """The answer currently being reviewed — for Reflector."""
-
-    def __init__(self):
-        super().__init__(priority=2)
-
-    async def fetch(self, question: str, session_id: str, **runtime) -> list[Fragment]:
-        answer = runtime.get("current_answer") or ""
-        if not answer:
-            return []
-        preview = answer[:800] + "..." if len(answer) > 800 else answer
-        return [Fragment(
-            source="review_target",
-            content=f"待审核回答:\n{preview}",
-            priority=self.priority,
-            metadata={"answer_length": len(answer)},
+            metadata={"tool_count": len(visible)},
         )]
 
 
@@ -286,23 +195,15 @@ class Gatherer:
     def __init__(self, memory_manager, tool_registry: dict | None = None):
         self._sources: list[Source] = []
 
-        # Always-on sources
+        # Static sources — system role, user question, tools (always available)
         self._sources.append(SystemPolicySource())
         self._sources.append(UserQuestionSource())
+        self._sources.append(ToolSource(tool_registry or {}))
 
-        # Memory-dependent sources
+        # Memory sources — conversation history + cross-session experience
         if memory_manager is not None:
             self._sources.append(ConversationSource(memory_manager))
             self._sources.append(EpisodicSource(memory_manager))
-
-        # Runtime sources (fed by Executor output / Planner output / Reflector target)
-        self._sources.append(SearchResultSource())
-        self._sources.append(KGConceptSource())
-        self._sources.append(PlannerOutputSource())
-        self._sources.append(ReflectorTargetSource())
-
-        # Tool registry
-        self._sources.append(ToolSource(tool_registry or {}))
 
     async def gather(self, question: str, session_id: str = "", **runtime) -> list[Fragment]:
         """Run all sources concurrently, return all fragments."""

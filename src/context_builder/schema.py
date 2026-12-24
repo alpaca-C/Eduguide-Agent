@@ -18,16 +18,10 @@ TEMPLATE = """## Role & Policies
 ## State
 {state}
 
-## Evidence
-{evidence}
-
 ## Context
-{context}
+{context}"""
 
-## Output Format
-{output_format}"""
-
-TEMPLATE_SECTIONS = ["role_policies", "task", "state", "evidence", "context", "output_format"]
+TEMPLATE_SECTIONS = ["role_policies", "task", "state", "context"]
 
 
 # ── Fragment (Gather 阶段产出) ──────────────────────────────────────────────
@@ -60,7 +54,7 @@ class ScoredFragment:
 class StructuredPrompt:
     """组织进固定模板的结构化 Prompt。"""
     sections: dict[str, str] = field(default_factory=dict)
-    # sections keys: role_policies, task, state, evidence, context, output_format
+    # sections keys: role_policies, task, state, context
     token_estimate: int = 0
     compressed: bool = False
 

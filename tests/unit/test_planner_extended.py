@@ -32,6 +32,22 @@ def planner():
 # _extract_json (replaces old _parse_json — returns None on failure, not {})
 # ========================================================================
 
+class TestDocListScoping:
+    def test_owner_is_forwarded_to_get_doc_names(self):
+        with patch(
+            "src.agents.qa.planner.get_doc_names", return_value=["a.pdf"]
+        ) as mocked:
+            assert Planner._get_doc_list("alice") == ["a.pdf"]
+        mocked.assert_called_once_with(owner_id="alice")
+
+    def test_default_scope_is_legacy(self):
+        with patch(
+            "src.agents.qa.planner.get_doc_names", return_value=[]
+        ) as mocked:
+            assert Planner._get_doc_list() == []
+        mocked.assert_called_once_with(owner_id="")
+
+
 class TestParseJson:
     def test_parse_valid_json(self):
         result = Planner._extract_json('{"key": "value"}')
@@ -365,7 +381,7 @@ class TestSalvagePartial:
     def test_invalid_tool_replaced_with_default(self):
         parsed = {"sub_questions": [{"id": 1, "question": "test", "tool": "made_up_tool"}]}
         result = Planner._salvage_partial(parsed)
-        assert result[0]["tool"] == "rag_search"
+        assert result[0]["tool"] == "rag_skill"
 
     def test_valid_tool_web_search_preserved(self):
         parsed = {"sub_questions": [{"id": 1, "question": "test", "tool": "web_search"}]}
@@ -387,14 +403,16 @@ class TestBuildToolList:
 
     def test_includes_registered_tools(self):
         result = Planner._build_tool_list()
-        assert "rag_search" in result or "rag_skill" in result
+        assert "rag_skill" in result
+        # Raw retrieval tiers are internal; the LLM must not see them.
+        assert "rag_fullsearch" not in result
 
     def test_returns_fallback_when_registry_unavailable(self):
-        with patch("src.tools.get_tool_registry", side_effect=Exception("boom")):
+        with patch("src.tools.get_llm_tools", side_effect=Exception("boom")):
             result = Planner._build_tool_list()
-            assert "rag_search" in result
+            assert "rag_skill" in result
 
     def test_returns_fallback_for_empty_registry(self):
-        with patch("src.tools.get_tool_registry", return_value={}):
+        with patch("src.tools.get_llm_tools", return_value={}):
             result = Planner._build_tool_list()
-            assert "rag_search" in result
+            assert "rag_skill" in result

@@ -93,35 +93,62 @@ def main():
 
     config = Cfg.from_env()
 
-    for doc_name, chunk_dicts in sorted(doc_chunks.items()):
+    def _to_text_chunk(cd: dict) -> TextChunk:
+        return TextChunk(
+            chunk_id=cd['chunk_id'],
+            text=cd['text'],
+            doc_filename=cd['doc_filename'],
+            chunk_index=cd['chunk_index'],
+            chapter_title=cd.get('chapter_title', ''),
+        )
+
+    doc_text_chunks = {d: [_to_text_chunk(cd) for cd in cds]
+                       for d, cds in doc_chunks.items()}
+    all_text_chunks = [c for cds in doc_text_chunks.values() for c in cds]
+
+    # Clean up artefacts from the previous build (self-loops, duplicate edges)
+    loops = kg.delete_self_loops()
+    if loops:
+        logger.info("Removed %d self-loop relations", loops)
+
+    totals = {}
+    for doc_name, chunks in sorted(doc_text_chunks.items()):
         # Skip BEIR datasets (indexed for evaluation, not KG extraction)
         if doc_name.startswith("beir:") or doc_name.startswith("beir"):
-            logger.info("Skipping BEIR dataset: %s (%d chunks)", doc_name, len(chunk_dicts))
+            logger.info("Skipping BEIR dataset: %s (%d chunks)", doc_name, len(chunks))
             continue
         logger.info("=" * 60)
-        logger.info("Re-extracting KG for: %s (%d chunks)", doc_name, len(chunk_dicts))
-
-        # Convert dicts back to TextChunk objects
-        chunks = []
-        for i, cd in enumerate(chunk_dicts):
-            chunks.append(TextChunk(
-                chunk_id=cd['chunk_id'],
-                text=cd['text'],
-                doc_filename=cd['doc_filename'],
-                chunk_index=cd['chunk_index'],
-                chapter_title=cd.get('chapter_title', ''),
-            ))
+        logger.info("Re-extracting KG for: %s (%d chunks)", doc_name, len(chunks))
 
         # Remove old KG data for this document
         removed = kg.remove_by_doc(doc_name)
         logger.info("  Removed %d old concepts for '%s'", removed, doc_name)
 
-        # Re-extract
+        # Re-extract — all_chunks is the whole corpus so quotes can be checked
+        # against every chunk and concept links cover the full document set.
         t0 = time.time()
-        result = extract_full_document(chunks, config, kg)
+        result = extract_full_document(chunks, config, kg, all_chunks=all_text_chunks)
         elapsed = time.time() - t0
         logger.info("  Extracted: %d concepts, %d relations in %.1fs",
                      result['concepts_extracted'], result['relations_extracted'], elapsed)
+        logger.info("  Dropped: concepts(no_name=%d, no_evidence=%d) "
+                    "relations(type=%d, evidence=%d, endpoint=%d, self_loop=%d, dup=%d) "
+                    "front_matter=%d merged=%d",
+                    result['concepts_dropped_no_name'],
+                    result['concepts_dropped_no_evidence'],
+                    result['relations_dropped_type'],
+                    result['relations_dropped_evidence'],
+                    result['relations_dropped_endpoint'],
+                    result['relations_dropped_self_loop'],
+                    result['relations_dropped_duplicate'],
+                    result['front_matter_skipped'],
+                    result['concepts_merged_existing'])
+        for k, v in result.items():
+            if isinstance(v, int):
+                totals[k] = totals.get(k, 0) + v
+
+    logger.info("-" * 60)
+    logger.info("Totals: %s", totals)
 
     # ── Verify ──
     stats_after = kg.stats()

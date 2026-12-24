@@ -1,0 +1,5 @@
+{"id":"sample-1","question":"小明有 5 个苹果，又买了 3 个，一共有多少个苹果？","answer":"#### 8","dataset":"gsm8k","meta":{"note":"GSM8K-style marker"}}
+{"id":"sample-2","question":"求方程 2x + 6 = 14 的解。","answer":"4","dataset":"aime","meta":{"note":"bare integer gold"}}
+{"id":"sample-3","question":"计算 \\frac{1}{4} + \\frac{1}{4}。","answer":"\\boxed{\\frac{1}{2}}","dataset":"math","meta":{"note":"MATH-style boxed fraction"}}
+{"id":"sample-4","question":"一个矩形的长是 8 cm，宽是 3 cm，面积是多少？","answer":"24","dataset":"cmath","meta":{"note":"unit-bearing numeric answer"}}
+{"id":"sample-5","question":"若 x^2 - 5x + 6 = 0，求所有解。","answer":"2, 3","dataset":"math","meta":{"note":"multiple answers"}}

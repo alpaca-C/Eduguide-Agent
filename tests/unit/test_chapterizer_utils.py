@@ -14,6 +14,8 @@ from src.agents.chapterizer import (
     _split_by_meta,
     _VALID_CN_CHAPTER,
     _NOISE_PATTERNS,
+    chapter_body_present,
+    drop_absent_chapters,
 )
 
 
@@ -247,6 +249,97 @@ class TestSplitByMeta:
         chapters = _split_by_meta(text, meta)
         # Duplicate positions should not create duplicate chapters
         assert len(chapters) <= 1
+
+
+# ========================================================================
+# TOC entries vs. chapters actually present in the file
+# ========================================================================
+
+_TOC = (
+    "目录\n"
+    "第一章 绪论 ........ 1\n"
+    "第二章 方法 ........ 45\n"
+    "第三章 实验 ........ 90\n"
+    "第四章 结论 ........ 140\n"
+)
+
+_FILLER = "正文内容。" * 80
+
+
+class TestChapterBodyPresent:
+    def test_toc_line_without_body_is_absent(self):
+        text = _TOC + "\n第一章 绪论\n" + _FILLER
+        ch = ChapterInfo(title="第二章 方法", start_marker="第二章 方法")
+        assert chapter_body_present(text, ch) is False
+
+    def test_body_heading_is_present(self):
+        text = _TOC + "\n第一章 绪论\n" + _FILLER
+        ch = ChapterInfo(title="第一章 绪论", start_marker="第一章 绪论")
+        assert chapter_body_present(text, ch) is True
+
+    def test_title_without_chapter_prefix_in_body(self):
+        text = _TOC + "\n第一章 绪论\n" + _FILLER
+        ch = ChapterInfo(title="第一章 绪论", start_marker="绪论正文开头")
+        assert chapter_body_present(text, ch) is True
+
+
+class TestDropAbsentChapters:
+    def test_drops_only_chapters_missing_from_a_one_chapter_file(self):
+        text = _TOC + "\n第一章 绪论\n" + _FILLER
+        chapters = [
+            ChapterInfo(title="第一章 绪论", text="第一章 绪论\n" + _FILLER,
+                        text_length=len("第一章 绪论\n" + _FILLER)),
+            ChapterInfo(title="第二章 方法", text="第二章 方法 ........ 45",
+                        text_length=18),
+            ChapterInfo(title="第三章 实验", text="第三章 实验 ........ 90",
+                        text_length=18),
+        ]
+        kept, dropped = drop_absent_chapters(chapters, text)
+        assert [c.title for c in kept] == ["第一章 绪论"]
+        assert dropped == ["第二章 方法", "第三章 实验"]
+
+    def test_keeps_all_when_full_book_contains_every_body(self):
+        text = (
+            _TOC
+            + "\n第一章 绪论\n" + _FILLER
+            + "\n第二章 方法\n" + _FILLER
+            + "\n第三章 实验\n" + _FILLER
+        )
+        chapters = [
+            ChapterInfo(title=t, text=f"{t}（目录检测）", text_length=0)
+            for t in ("第一章 绪论", "第二章 方法", "第三章 实验")
+        ]
+        kept, dropped = drop_absent_chapters(chapters, text)
+        assert len(kept) == 3
+        assert dropped == []
+
+    def test_keeps_all_when_matcher_finds_nothing(self):
+        """Avoid deleting real chapters when headings are worded differently."""
+        text = "目录\n第一章 绪论 1\n第二章 方法 45\n第三章 实验 90\n"
+        chapters = [
+            ChapterInfo(title="Introduction", text="（目录检测）", text_length=0),
+            ChapterInfo(title="Methods", text="（目录检测）", text_length=0),
+        ]
+        kept, dropped = drop_absent_chapters(chapters, text)
+        assert kept == chapters
+        assert dropped == []
+
+    def test_long_chapters_are_trusted_even_if_not_matched(self):
+        text = "第一章 绪论\n" + _FILLER
+        chapters = [
+            ChapterInfo(title="第一章 绪论", text="正文", text_length=2),
+            ChapterInfo(title="同名但正文很长", text=_FILLER, text_length=400),
+        ]
+        kept, dropped = drop_absent_chapters(chapters, text)
+        assert kept == chapters
+        assert dropped == []
+
+    def test_single_chapter_is_left_alone(self):
+        text = "目录\n第二章 方法 45\n"
+        chapters = [ChapterInfo(title="第二章 方法", text="（目录检测）", text_length=0)]
+        kept, dropped = drop_absent_chapters(chapters, text)
+        assert kept == chapters
+        assert dropped == []
 
 
 # ========================================================================

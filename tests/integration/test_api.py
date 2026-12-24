@@ -30,7 +30,7 @@ def client(mock_deps):
         {"role": "user", "content": "什么是电场？"},
         {"role": "assistant", "content": "电场是..."},
     ]
-    mock_deps.store.delete_session.return_value = None
+    mock_deps.store.delete_session.return_value = True
     mock_deps.store.add_chat_message.return_value = None
     mock_deps.store.save_session.return_value = None
 

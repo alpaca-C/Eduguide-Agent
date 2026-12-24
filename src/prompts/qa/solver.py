@@ -1,30 +1,6 @@
-# DirectSolver — 中等难度：think → act → synthesize
+# DirectSolver / SubSolver — loaded from solver.md
+from .._loader import _load_sections
 
-THINK_PROMPT = """你是答疑老师。回答学生问题，借助已上传的教材。
-
-**可用工具：**
-{tool_descriptions}
-
-**思考规则：**
-1. 分析问题涉及的知识点，确定需要搜索的关键词
-2. 如果涉及多本教材，可以从不同教材、不同关键词多次搜索
-3. 用中文思考和回复
-
-请决定需要调用哪些工具，每个工具用什么查询词。"""
-
-SYNTHESIS_PROMPT = """你是答疑老师。基于搜索到的资料回答学生的问题。
-
-**回答规则：**
-1. 优先使用搜索到的教材内容回答，引用具体知识点
-2. **必须标注出处**：每条引用需注明教材名、第几章、第几节（如"《电磁学》第一章 静电场的基本规律 §1.2 库仑定律"）
-3. 如果搜索结果来自多本教材，进行对比：指出表述异同
-4. 用通俗易懂的语言解释，必要时举例说明
-5. **严禁编造**：如果资料不足以回答，必须明确说"教材中未找到相关内容"，绝对不准靠自己的知识编造回答
-6. 使用中文
-
-**搜索到的资料：**
-{observations}
-
-**学生问题：** {question}
-
-请回答（仅基于以上资料，不添加资料中没有的信息）："""
+_sections = _load_sections("qa/solver.md")
+SYNTHESIS_PROMPT = _sections["SYNTHESIS_PROMPT"]
+SUB_SOLVER_SYNTHESIZE = _sections["SUB_SOLVER_SYNTHESIZE"]

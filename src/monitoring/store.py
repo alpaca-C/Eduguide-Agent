@@ -41,10 +41,9 @@ class TokenStore:
         return str(self._db_path)
 
     def _get_conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._db_path))
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=3000")
-        return conn
+        from src.sqlite_utils import connect as sqlite_connect
+
+        return sqlite_connect(self._db_path)
 
     def _init_db(self):
         conn = self._get_conn()

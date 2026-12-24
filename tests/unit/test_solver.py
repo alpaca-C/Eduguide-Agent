@@ -272,12 +272,12 @@ class TestAnswer:
         Rewriter has been moved upstream (orchestrator). DirectSolver now
         receives pre-rewritten queries via normalized_queries parameter.
         """
-        # Mock rag_search tool — returns one result per query
+        # Mock the strategy entry — returns one result per query
         rag_mock = AsyncMock(return_value=ToolResult(
             tool_name="rag_search", query="test",
             content="some search result",
         ))
-        solver._tools = {"rag_search": {"name": "rag_search", "func": rag_mock}}
+        solver._tools = {"rag_skill": {"name": "rag_skill", "func": rag_mock}}
 
         # Mock LLM synthesis
         solver._llm_retry = AsyncMock(
@@ -294,6 +294,89 @@ class TestAnswer:
         assert len(result["tool_calls"]) == 2
 
     @pytest.mark.asyncio
+    async def test_attachment_context_reaches_synthesis(self, solver):
+        """Session evidence is appended for the synthesis call only."""
+        rag_mock = AsyncMock(return_value=ToolResult(
+            tool_name="rag_search", query="示例", content="教材中的边界示例",
+        ))
+        solver._tools = {"rag_skill": {"name": "rag_skill", "func": rag_mock}}
+        solver._llm_retry = AsyncMock(return_value=_make_llm_response("答案"))
+
+        await solver._answer(
+            "这个示例有图吗", doc_filter=None, chat_history=None,
+            normalized_queries=["示例"], has_attachments=True,
+            attachment_context="=== 本次会话附件资料 ===\n[第 14 页]\nboundary example",
+        )
+
+        messages = solver._llm_retry.call_args[0][0]
+        human = messages[-1].content
+        assert "本次会话附件资料" in human
+        assert "boundary example" in human
+        # Retrieval itself never sees the attachment text.
+        assert rag_mock.call_args.kwargs["query"] == "示例"
+
+    @pytest.mark.asyncio
+    async def test_no_attachment_context_leaves_prompt_clean(self, solver):
+        rag_mock = AsyncMock(return_value=ToolResult(
+            tool_name="rag_search", query="x", content="教材结果",
+        ))
+        solver._tools = {"rag_skill": {"name": "rag_skill", "func": rag_mock}}
+        solver._llm_retry = AsyncMock(return_value=_make_llm_response("答案"))
+
+        await solver._answer(
+            "什么是梯度下降", doc_filter=None, chat_history=None,
+            normalized_queries=["梯度下降"],
+        )
+
+        messages = solver._llm_retry.call_args[0][0]
+        assert "本次会话附件资料" not in messages[-1].content
+
+    @pytest.mark.asyncio
+    async def test_tool_hint_selects_chapter_overview(self, solver):
+        """Router's tool_hint wins when the lexical rule misses ("有哪些应用")."""
+        chapter_mock = AsyncMock(return_value=ToolResult(
+            tool_name="chapter_overview", query="NLP有哪些应用",
+            content="=== 全书概览 ===\n1. 第1章 ...",
+        ))
+        rag_mock = AsyncMock(return_value=ToolResult(
+            tool_name="rag_search", query="x", content="paragraph",
+        ))
+        solver._tools = {
+            "chapter_overview": {"name": "chapter_overview", "func": chapter_mock},
+            "rag_skill": {"name": "rag_skill", "func": rag_mock},
+        }
+        solver._llm_retry = AsyncMock(return_value=_make_llm_response("答案"))
+
+        result = await solver._answer(
+            "NLP有哪些应用", doc_filter=None, chat_history=None,
+            normalized_queries=["NLP应用"], tool_hint="chapter_overview",
+        )
+
+        assert result["route"] == "done"
+        chapter_mock.assert_awaited_once()
+        rag_mock.assert_not_awaited()
+        assert result["tool_calls"][0]["tool"] == "chapter_overview"
+
+    @pytest.mark.asyncio
+    async def test_tool_hint_forces_full_strategy(self, solver):
+        """A rag_fullsearch hint reaches the strategy as force_full=True."""
+        skill_mock = AsyncMock(return_value=ToolResult(
+            tool_name="rag_fullsearch", query="x", content="merged results",
+        ))
+        solver._tools = {"rag_skill": {"name": "rag_skill", "func": skill_mock}}
+        solver._llm_retry = AsyncMock(return_value=_make_llm_response("答案"))
+
+        result = await solver._answer(
+            "两个概念的区别", doc_filter=None, chat_history=None,
+            normalized_queries=["q"], tool_hint="rag_fullsearch",
+        )
+
+        assert result["route"] == "done"
+        skill_mock.assert_awaited_once()
+        assert skill_mock.call_args.kwargs["force_full"] is True
+        assert result["tool_calls"][0]["tool"] == "rag_fullsearch"
+
+    @pytest.mark.asyncio
     async def test_answer_no_results_but_synthesis_ok(self, solver):
         """With empty/invalid observations, guard returns empty_result (no hallucination).
 
@@ -302,8 +385,8 @@ class TestAnswer:
         the guard will reject.
         """
         solver._tools = {
-            "rag_search": {
-                "name": "rag_search",
+            "rag_skill": {
+                "name": "rag_skill",
                 "func": AsyncMock(return_value=ToolResult(
                     tool_name="rag_search", query="test",
                     content="未找到相关内容",  # guard rejects this
@@ -325,8 +408,8 @@ class TestAnswer:
         """Guard catches empty/invalid observations; refuses to synthesize."""
         # All observations filtered out by guard: empty content + "未找到" marker
         solver._tools = {
-            "rag_search": {
-                "name": "rag_search",
+            "rag_skill": {
+                "name": "rag_skill",
                 "func": AsyncMock(return_value=ToolResult(
                     tool_name="rag_search", query="test",
                     content="（本地资料中未找到相关内容）",  # guard rejects
@@ -347,8 +430,8 @@ class TestAnswer:
     async def test_answer_handles_synthesis_failure(self, solver):
         """When LLM synthesis fails, should return error reply."""
         solver._tools = {
-            "rag_search": {
-                "name": "rag_search",
+            "rag_skill": {
+                "name": "rag_skill",
                 "func": AsyncMock(return_value=ToolResult(
                     tool_name="rag_search", query="test", content="results",
                 )),
@@ -376,8 +459,8 @@ class TestSolverRun:
         """run() should extract question from AgentInput and return AgentOutput."""
         # Must have a working tool that returns valid content
         solver._tools = {
-            "rag_search": {
-                "name": "rag_search",
+            "rag_skill": {
+                "name": "rag_skill",
                 "func": AsyncMock(return_value=ToolResult(
                     tool_name="rag_search", query="q1", content="valid search results",
                 )),
@@ -406,7 +489,7 @@ class TestSolverRun:
         Note: synthesis exceptions are caught inside _answer (returns graceful msg).
         Only unhandled exceptions (e.g., tool registry KeyError) propagate to run().
         """
-        # No tools registered → KeyError at line 85 in solver._answer
+        # No tools registered → KeyError when the strategy entry is missing
         solver._tools = {}
 
         inp = AgentInput(metadata={
@@ -417,4 +500,4 @@ class TestSolverRun:
         result = await solver.run(inp)
 
         assert result.success is False
-        assert "rag_search" in result.error
+        assert "rag_skill" in result.error

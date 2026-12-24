@@ -18,6 +18,9 @@ import os
 # In CI, this triggers real HTTP connections. Mock it before any imports.
 os.environ.setdefault("LLM_API_KEY", "test-mock-key")
 os.environ.setdefault("LLM_BASE_URL", "http://127.0.0.1:1")
+# Tests exercise route logic, not the login flow. Production defaults to on;
+# the auth-specific tests opt back in via monkeypatch.
+os.environ.setdefault("AUTH_ENABLED", "false")
 
 from pathlib import Path
 
@@ -64,6 +67,7 @@ def _patch_all_deps(
     mock_mm.short_term.add_message = store.add_chat_message
     mock_mm.short_term.save_session = store.save_session
     mock_mm.short_term.delete_session = store.delete_session
+    mock_mm.short_term.ensure_session = store.ensure_session
     mock_mm.short_term.build_context = MagicMock(return_value="")
     # recall() returns a MemoryContext-like object (no episodic — caches are separate)
     mock_mm.recall = MagicMock(return_value=MagicMock(
@@ -74,6 +78,13 @@ def _patch_all_deps(
     mock_cache = MagicMock()
     mock_cache.find_search.return_value = None
     mock_cache.find_plan.return_value = None
+
+    # Session attachments — default to "none", so the chat path stays lean.
+    mock_attachments = MagicMock()
+    mock_attachments.get.return_value = []
+    mock_attachments.list.return_value = []
+    mock_attachments.count.return_value = 0
+    mock_attachments.delete.return_value = True
 
     patches = {
         # -- router-level overrides (each router has its own ``from .deps``) --
@@ -95,6 +106,9 @@ def _patch_all_deps(
         "src.api.deps.memory_manager": mock_mm,
         "src.api.deps.exact_cache": mock_cache,
         "src.api.router_chat.exact_cache": mock_cache,
+        "src.api.router_chat.config": MagicMock(),
+        "src.api.router_chat.working_attachments": mock_attachments,
+        "src.api.router_sessions.working_attachments": mock_attachments,
 
         # -- file paths --
         "src.api.deps.UPLOAD_DIR": fake_upload_dir,

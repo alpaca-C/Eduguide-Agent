@@ -33,12 +33,13 @@ from .memory.short_term import ShortTermMemory
 from .memory.episodic import EpisodicMemory
 from .memory.semantic import SemanticMemory
 from .memory.manager import MemoryManager
+from .memory.working_attachments import WorkingAttachmentStore
 from .cache import ExactMatchCache
 from .context_builder import GSSCPipeline
 from .tools import get_tool_registry
-from .tools.rag_retrieval import RAGRetrievalStrategy
-from .skills.problem_solve import ProblemSolveSkill
-from .skills.exercise_tutor import ExerciseTutorSkill
+from .tools.rag_retrieval import RAGRetrievalStrategy, get_rag_strategy
+from .skills.problem_solve.skill import ProblemSolveSkill
+from .skills.exercise_tutor.skill import ExerciseTutorSkill
 from .skills import SkillRegistry
 from .supervisor import Supervisor
 
@@ -68,6 +69,9 @@ class AppContext:
 
     # Episodic memory (also accessible via memory_manager.episodic)
     episodic_memory: EpisodicMemory = field(default=None, repr=False)
+
+    # Session-scoped attachments from the QA composer (working memory only)
+    working_attachments: WorkingAttachmentStore = field(default=None, repr=False)
 
     # Standalone cache (not part of memory — performance acceleration only)
     exact_cache: ExactMatchCache = field(default=None, repr=False)
@@ -123,6 +127,12 @@ def init_context(
         knowledge_graph=kg,
     )
 
+    # Session-scoped chat attachments: files only, never indexed.
+    ctx.working_attachments = WorkingAttachmentStore(
+        max_bytes=config.chat_attachment_max_mb * 1024 * 1024,
+        max_files=config.chat_attachment_max_files,
+    )
+
     # Eager-init light objects — skip in CI to avoid network calls
     _in_ci = _os.environ.get("CI", "") or _os.environ.get("GITHUB_ACTIONS", "")
     if not _in_ci:
@@ -144,11 +154,25 @@ def init_context(
     from .tools.rag_search import init_rag_tool
     init_rag_tool(vs=ctx.vector_store, kg=ctx.knowledge_graph)
 
+    # Per-chapter summaries read the same chunks; the tool generates lazily
+    # and caches to data/chapter_summaries.db.
+    from .tools.chapter_overview import init_chapter_overview
+    init_chapter_overview(vs=ctx.vector_store, kg=ctx.knowledge_graph, config=config)
+
     # Build standalone exact-match cache (not part of memory)
     ctx.exact_cache = ExactMatchCache(store)
 
-    # Build EpisodicMemory — cross-session experience recording + semantic recall
-    ctx.episodic_memory = EpisodicMemory()
+    # Build EpisodicMemory — cross-session experience recording + semantic recall.
+    # Pass retention + embedding config explicitly so behavior does not depend
+    # on .env having been loaded before this module is imported.
+    ctx.episodic_memory = EpisodicMemory(
+        ttl_days=config.episode_ttl_days,
+        purge_interval_hours=config.episode_purge_interval_hours,
+        embedding_model_path=(
+            config.embedding_model_path or config.bge_m3_model_path
+        ),
+        enable_chroma=config.episodic_enable_chroma,
+    )
 
     # Build unified MemoryManager — short_term + episodic + semantic
     ctx.memory_manager = MemoryManager(
@@ -170,9 +194,11 @@ def init_context(
     )
     logger.info("GSSCPipeline: Gather→Select→Structure→Compress ready")
 
-    # Build RAG retrieval skill (manages fast/full tier switching)
-    ctx.rag_skill = RAGRetrievalStrategy()
-    logger.info("RAGRetrievalStrategy: Dense+CE (default) / Dense+Sparse+Graph+CE (full) ready")
+    # The registry's rag_skill tool delegates to this singleton. Constructing a
+    # second instance here would split escalation state between the orchestrator
+    # (which marks queries unsatisfied) and the tool (which does the searching).
+    ctx.rag_skill = get_rag_strategy()
+    logger.info("RAGRetrievalStrategy: Dense (default) / Dense+Sparse+Graph+CE (full) ready")
 
     # Build QASystem → wrap in ProblemSolveSkill → build Supervisor
     # Skip in CI: tests mock their own QASystem instances
@@ -201,9 +227,9 @@ def init_context(
     # Update RAG tool with MemoryManager (enables unified recall path)
     init_rag_tool(memory_manager=ctx.memory_manager)
 
-    # Initialize harness hooks (logging, permissions, rate limits)
+    # Initialize harness hooks (logging, permissions, rate limits, budget)
     from .harness import init_hooks
-    init_hooks()
+    init_hooks(config)
 
     _ctx = ctx
     logger.info("AppContext initialized successfully")

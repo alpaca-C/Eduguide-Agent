@@ -40,22 +40,32 @@ class ShortTermMemory:
         """Add a chat message to a session and bump updated_at."""
         return self._store.add_chat_message(session_id, role, content)
 
-    def get_history(self, session_id: str) -> list[dict]:
-        """Get chat history for a session ordered by time."""
-        return self._store.get_chat_history(session_id)
+    def get_history(self, session_id: str, owner_id: str = "") -> list[dict]:
+        """Get chat history for a session ordered by time (owner-scoped)."""
+        return self._store.get_chat_history(session_id, owner_id=owner_id)
+
+    def delete_last_message(self, session_id: str, role: str | None = None) -> bool:
+        """Remove the most recent message (rollback on paused requests)."""
+        return self._store.delete_last_message(session_id, role)
 
     def save_session(self, session_id: str, topic: str,
-                     plan: list[dict] | None = None, report: str = ""):
-        return self._store.save_session(session_id, topic, plan, report)
+                     plan: list[dict] | None = None, report: str = "",
+                     owner_id: str = ""):
+        return self._store.save_session(
+            session_id, topic, plan, report, owner_id=owner_id,
+        )
 
-    def get_session(self, session_id: str) -> dict | None:
-        return self._store.get_session(session_id)
+    def ensure_session(self, session_id: str, owner_id: str, topic: str = "") -> bool:
+        return self._store.ensure_session(session_id, owner_id, topic)
 
-    def list_sessions(self) -> list[dict]:
-        return self._store.list_sessions()
+    def get_session(self, session_id: str, owner_id: str = "") -> dict | None:
+        return self._store.get_session(session_id, owner_id=owner_id)
 
-    def delete_session(self, session_id: str):
-        return self._store.delete_session(session_id)
+    def list_sessions(self, owner_id: str = "") -> list[dict]:
+        return self._store.list_sessions(owner_id=owner_id)
+
+    def delete_session(self, session_id: str, owner_id: str = "") -> bool:
+        return self._store.delete_session(session_id, owner_id=owner_id)
 
     # ── History compression ─────────────────────────────────────────────
 

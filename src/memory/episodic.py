@@ -29,128 +29,142 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from src.sqlite_utils import connect as sqlite_connect
+
 logger = logging.getLogger(__name__)
+
+# Relative model paths in .env (e.g. "models/qwen3-embedding") must resolve
+# against the project root, not whatever cwd the process happened to start in.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _as_float(value, default: float = 0.0) -> float:
+    """Coerce legacy TEXT timestamps / NULLs to float without raising."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 # ── Data model ──────────────────────────────────────────────────────────────
 
 @dataclass
 class Episode:
-    """A single recorded experience in episodic memory.
+    """A single recorded experience. Only fields that Agents can consume.
 
-    Core fields (always populated):
-        id, task_goal, task_type, context, actions, observations, outcome,
-        reflection, session_id, user_id, created_at
+    When this episode appears in GSSC State section, every field answers:
+      "What can the Agent do with this information?"
 
-    Diagnosis fields (populated when Reflector provides feedback):
-        failure_stage: "router" | "rewriter" | "planner.plan" | "executor"
-                      | "planner.solve" | "none"
-        insufficiency_type: "plan" | "knowledge" | "reasoning" | ""
-        missing_aspects: what the answer was missing
-        suggested_queries: Reflector's suggested search terms
+    Core:
+        id, user_id, session_id, created_at
+        question:  the original user question (used for semantic recall matching)
+        route:     reasoning | calculating | trivial
 
-    Lesson fields (human-readable insights):
-        lesson: one-line takeaway
-        corrected_behavior: what to do differently next time
-        good_pattern: what went well (positive reinforcement)
+    Success pattern (always populated):
+        sub_questions: Planner's decomposition — seed for future similar questions
+        keywords:      actual search terms used — Rewriter can reuse
+        rounds:        rounds taken to reach sufficient answer
 
-    Matching fields (for semantic recall quality):
-        question_pattern: abstracted question pattern ("物理公式推导")
-        keywords: matching keywords extracted from the question
+    Failure lesson (only filled when Reflector returned INSUFFICIENT):
+        insufficiency_type: plan | knowledge | reasoning — determines repair path
+        insight:            what was missing / what went wrong (one-liner)
+        fix:                suggested search query to try next time
     """
     id: str
-    task_goal: str
-    task_type: str = ""
-    context: dict = field(default_factory=dict)
-    actions: list[dict] = field(default_factory=list)
-    observations: list[str] = field(default_factory=list)
-    outcome: dict = field(default_factory=dict)
-    reflection: dict = field(default_factory=dict)
-    session_id: str = ""
     user_id: str = ""
+    session_id: str = ""
     created_at: float = 0.0
 
-    # ── Diagnosis (from Reflector verdict) ──
-    failure_stage: str = ""
-    insufficiency_type: str = ""       # "plan" | "knowledge" | "reasoning"
-    missing_aspects: list[str] = field(default_factory=list)
-    suggested_queries: list[str] = field(default_factory=list)
+    question: str = ""
+    route: str = ""
 
-    # ── Lessons (structured insights) ──
-    lesson: str = ""
-    corrected_behavior: str = ""
-    good_pattern: str = ""
-
-    # ── Matching ──
-    question_pattern: str = ""
+    # Success pattern
+    sub_questions: list[str] = field(default_factory=list)
     keywords: list[str] = field(default_factory=list)
+    rounds: int = 0
+
+    # Failure lesson
+    insufficiency_type: str = ""  # plan | knowledge | reasoning | ""
+    insight: str = ""
+    fix: str = ""
 
     def to_dict(self) -> dict:
         return {
             "id": self.id,
-            "task_goal": self.task_goal,
-            "task_type": self.task_type,
-            "context": self.context,
-            "actions": self.actions,
-            "observations": self.observations,
-            "outcome": self.outcome,
-            "reflection": self.reflection,
-            "session_id": self.session_id,
             "user_id": self.user_id,
+            "session_id": self.session_id,
             "created_at": self.created_at,
-            "failure_stage": self.failure_stage,
-            "insufficiency_type": self.insufficiency_type,
-            "missing_aspects": self.missing_aspects,
-            "suggested_queries": self.suggested_queries,
-            "lesson": self.lesson,
-            "corrected_behavior": self.corrected_behavior,
-            "good_pattern": self.good_pattern,
-            "question_pattern": self.question_pattern,
+            "question": self.question,
+            "route": self.route,
+            "sub_questions": self.sub_questions,
             "keywords": self.keywords,
+            "rounds": self.rounds,
+            "insufficiency_type": self.insufficiency_type,
+            "insight": self.insight,
+            "fix": self.fix,
         }
 
     @classmethod
     def from_row(cls, row: tuple) -> "Episode":
-        """Reconstruct from SQLite row. Handles both old (11-col) and new (20-col) rows."""
+        """Reconstruct from SQLite row. Handles both old (20-col) and new (13-col) rows."""
         n = len(row)
+        # New format: 13 columns (id,question,route,sub_q,keywords,rounds,
+        #              ins_type,insight,fix,user_id,session_id,created_at,...)
+        # Old format: 20 columns with task_goal at [1], task_type at [2], etc.
+        # Detect: if column 3 is JSON (old context_json), use old parser
+        col3 = row[3] if n > 3 else ""
+        if col3 and (col3.startswith("{") or col3.startswith("[")):
+            # Old format — map to new fields
+            def _j(val, default=None):
+                if val is None:
+                    return default
+                try:
+                    return json.loads(val)
+                except (json.JSONDecodeError, TypeError):
+                    return default
+            return cls(
+                id=row[0],
+                question=row[1] if n > 1 else "",           # old task_goal
+                route=row[2] if n > 2 else "",              # old task_type
+                sub_questions=[],                            # old didn't have this
+                keywords=_j(row[19] if n > 19 else "", []), # old keywords column
+                rounds=0,                                    # old didn't have this
+                insufficiency_type=row[12] if n > 12 else "",
+                insight=row[15] if n > 15 else "",          # old lesson
+                fix=row[16] if n > 16 else "",              # old corrected_behavior
+                user_id=row[9] if n > 9 else "",
+                session_id=row[8] if n > 8 else "",
+                created_at=_as_float(row[10] if n > 10 else 0.0),
+            )
+        # New format
         return cls(
             id=row[0],
-            task_goal=row[1],
-            task_type=row[2] if n > 2 else "",
-            context=json.loads(row[3]) if n > 3 and row[3] else {},
-            actions=json.loads(row[4]) if n > 4 and row[4] else [],
-            observations=json.loads(row[5]) if n > 5 and row[5] else [],
-            outcome=json.loads(row[6]) if n > 6 and row[6] else {},
-            reflection=json.loads(row[7]) if n > 7 and row[7] else {},
-            session_id=row[8] if n > 8 else "",
+            question=row[1] if n > 1 else "",
+            route=row[2] if n > 2 else "",
+            sub_questions=json.loads(row[3]) if n > 3 and row[3] else [],
+            keywords=json.loads(row[4]) if n > 4 and row[4] else [],
+            rounds=int(row[5]) if n > 5 and row[5] else 0,
+            insufficiency_type=row[6] if n > 6 else "",
+            insight=row[7] if n > 7 else "",
+            fix=row[8] if n > 8 else "",
             user_id=row[9] if n > 9 else "",
-            created_at=row[10] if n > 10 else 0.0,
-            # New fields (columns 11-19, nullable)
-            failure_stage=row[11] if n > 11 else "",
-            insufficiency_type=row[12] if n > 12 else "",
-            missing_aspects=json.loads(row[13]) if n > 13 and row[13] else [],
-            suggested_queries=json.loads(row[14]) if n > 14 and row[14] else [],
-            lesson=row[15] if n > 15 else "",
-            corrected_behavior=row[16] if n > 16 else "",
-            good_pattern=row[17] if n > 17 else "",
-            question_pattern=row[18] if n > 18 else "",
-            keywords=json.loads(row[19]) if n > 19 and row[19] else [],
+            session_id=row[10] if n > 10 else "",
+            created_at=_as_float(row[11] if n > 11 else 0.0),
         )
 
     def _search_text(self) -> str:
-        """Build the searchable text for vector embedding."""
-        parts = [self.task_goal]
-        parts.extend(self.observations)
-        # Prefer structured lesson field (new), fall back to reflection dict (legacy)
-        lesson_text = self.lesson or self.reflection.get("lesson", "")
-        if lesson_text:
-            parts.append(lesson_text)
-        if self.corrected_behavior:
-            parts.append(self.corrected_behavior)
-        if self.question_pattern:
-            parts.append(self.question_pattern)
+        """Build the searchable text for vector embedding.
+
+        question + keywords + insight + fix — the fields that help
+        match a new question to relevant past experience.
+        """
+        parts = [self.question]
         if self.keywords:
             parts.extend(self.keywords)
+        if self.insight:
+            parts.append(self.insight)
+        if self.fix:
+            parts.append(self.fix)
         return " ".join(parts)
 
 
@@ -160,17 +174,31 @@ class EpisodicMemory:
     """跨 session 的情景记忆 — 记录经验、语义召回。
 
     SQLite: 完整结构化数据 (episodes 表)
-    ChromaDB: 向量索引 (task_goal + observations + reflection.lesson)
+    ChromaDB: 向量索引 (question + keywords + insight + fix)
     """
 
     COLLECTION_NAME = "episodes"
 
-    def __init__(self, storage_dir: str = ""):
+    def __init__(
+        self,
+        storage_dir: str = "",
+        ttl_days: int = 180,
+        purge_interval_hours: int = 24,
+        embedding_model_path: str = "",
+        enable_chroma: bool = True,
+    ):
         if storage_dir:
             persist_dir = Path(storage_dir)
         else:
             persist_dir = Path(__file__).resolve().parent.parent.parent / "data"
         persist_dir.mkdir(parents=True, exist_ok=True)
+
+        # ── Retention ──
+        # 0 = keep forever; otherwise episodes older than ttl_days are
+        # hidden from recall immediately and physically purged lazily.
+        self._ttl_days = max(0, int(ttl_days))
+        self._purge_interval = max(0.0, float(purge_interval_hours)) * 3600
+        self._last_purge = 0.0
 
         # ── SQLite ──
         self._db_path = str(persist_dir / "episodes.db")
@@ -181,87 +209,140 @@ class EpisodicMemory:
         self._ef = None   # lazy init via _ensure_chroma
         self._collection = None
         self._client = None
+        self._embedding_model_path = embedding_model_path or ""
+        self._enable_chroma = enable_chroma
+        self._chroma_status = "disabled" if not enable_chroma else "not_initialized"
+        self._chroma_retry_after = 0.0
+
+        logger.info(
+            "EpisodicMemory: ttl=%s, purge_interval=%sh, chroma=%s, model=%s",
+            f"{self._ttl_days}d" if self._ttl_days else "off",
+            purge_interval_hours,
+            "enabled" if enable_chroma else "disabled",
+            self._resolve_model_source(),
+        )
 
     # ── SQLite ──────────────────────────────────────────────────────────
 
     def _init_sqlite(self):
-        with sqlite3.connect(self._db_path) as conn:
+        with sqlite_connect(self._db_path) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS episodes (
                     id TEXT PRIMARY KEY,
-                    task_goal TEXT NOT NULL,
-                    task_type TEXT DEFAULT '',
-                    context_json TEXT DEFAULT '{}',
-                    actions_json TEXT DEFAULT '[]',
-                    observations_json TEXT DEFAULT '[]',
-                    outcome_json TEXT DEFAULT '{}',
-                    reflection_json TEXT DEFAULT '{}',
-                    session_id TEXT DEFAULT '',
+                    question TEXT NOT NULL,
+                    route TEXT DEFAULT '',
+                    sub_questions_json TEXT DEFAULT '[]',
+                    keywords_json TEXT DEFAULT '[]',
+                    rounds INTEGER DEFAULT 0,
+                    insufficiency_type TEXT DEFAULT '',
+                    insight TEXT DEFAULT '',
+                    fix TEXT DEFAULT '',
                     user_id TEXT DEFAULT '',
+                    session_id TEXT DEFAULT '',
                     created_at REAL NOT NULL
                 )
             """)
-            # Migrations: add columns that may not exist in older DBs
+            # Migrations: add new columns to older DBs
             migrations = [
-                "ALTER TABLE episodes ADD COLUMN user_id TEXT DEFAULT ''",
-                "ALTER TABLE episodes ADD COLUMN failure_stage TEXT DEFAULT ''",
-                "ALTER TABLE episodes ADD COLUMN insufficiency_type TEXT DEFAULT ''",
-                "ALTER TABLE episodes ADD COLUMN missing_aspects_json TEXT DEFAULT '[]'",
-                "ALTER TABLE episodes ADD COLUMN suggested_queries_json TEXT DEFAULT '[]'",
-                "ALTER TABLE episodes ADD COLUMN lesson TEXT DEFAULT ''",
-                "ALTER TABLE episodes ADD COLUMN corrected_behavior TEXT DEFAULT ''",
-                "ALTER TABLE episodes ADD COLUMN good_pattern TEXT DEFAULT ''",
-                "ALTER TABLE episodes ADD COLUMN question_pattern TEXT DEFAULT ''",
+                "ALTER TABLE episodes ADD COLUMN question TEXT DEFAULT ''",
+                "ALTER TABLE episodes ADD COLUMN route TEXT DEFAULT ''",
+                "ALTER TABLE episodes ADD COLUMN sub_questions_json TEXT DEFAULT '[]'",
                 "ALTER TABLE episodes ADD COLUMN keywords_json TEXT DEFAULT '[]'",
+                "ALTER TABLE episodes ADD COLUMN rounds INTEGER DEFAULT 0",
+                "ALTER TABLE episodes ADD COLUMN insufficiency_type TEXT DEFAULT ''",
+                "ALTER TABLE episodes ADD COLUMN insight TEXT DEFAULT ''",
+                "ALTER TABLE episodes ADD COLUMN fix TEXT DEFAULT ''",
+                "ALTER TABLE episodes ADD COLUMN user_id TEXT DEFAULT ''",
+                "ALTER TABLE episodes ADD COLUMN session_id TEXT DEFAULT ''",
             ]
             for m in migrations:
                 try:
                     conn.execute(m)
                 except sqlite3.OperationalError:
                     pass  # column already exists
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_ep_task_type ON episodes(task_type)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_ep_created ON episodes(created_at)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ep_route ON episodes(route)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ep_user ON episodes(user_id)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_ep_failure_stage ON episodes(failure_stage)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ep_created ON episodes(created_at)")
             conn.commit()
 
     # ── ChromaDB (lazy init, best-effort) ────────────────────────────────
 
-    def _ensure_chroma(self):
+    def _resolve_model_source(self) -> str:
+        """Resolve the embedding model to an absolute local path when possible.
+
+        Relative paths are anchored at the project root so starting the
+        process from another cwd does not silently disable Chroma. A value
+        that is not a local directory is returned untouched (HF model ID).
+        """
+        src = (
+            self._embedding_model_path
+            or os.environ.get("EMBEDDING_MODEL_PATH")
+            or os.environ.get("BGE_M3_MODEL_PATH")
+            or "Qwen/Qwen3-Embedding-0.6B"
+        )
+        p = Path(src).expanduser()
+        if not p.is_absolute():
+            p = PROJECT_ROOT / p
+        return str(p) if p.is_dir() else src
+
+    @staticmethod
+    def _is_local_model(src: str) -> bool:
+        try:
+            return Path(src).is_dir()
+        except OSError:
+            return False
+
+    def _cutoff(self) -> float:
+        """Timestamp before which an episode is expired. 0 = no expiry."""
+        if self._ttl_days <= 0:
+            return 0.0
+        return time.time() - self._ttl_days * 86400
+
+    def _is_expired(self, ep: "Episode", cutoff: float | None = None) -> bool:
+        if cutoff is None:
+            cutoff = self._cutoff()
+        return bool(cutoff) and (not ep.created_at or ep.created_at < cutoff)
+
+    def _ensure_chroma(self, force: bool = False):
         """Initialize ChromaDB collection. Fails gracefully if model unavailable.
 
         Sets self._collection = False on failure — SQLite still works.
+        A failed attempt is retried after a backoff (see record/recall), so a
+        long-running process can recover if the model/env becomes available.
         """
-        if self._collection is not None:
+        if not self._enable_chroma:
+            self._chroma_status = "disabled"
+            self._collection = False
             return
-        if self._collection is False:  # previously failed, don't retry
+        if self._collection is not None and self._collection is not False:
             return
+        if self._collection is False and not force:
+            if time.time() < self._chroma_retry_after:
+                return
+            # Backoff elapsed — allow another attempt.
+            self._collection = None
 
         # Quick pre-check: if the embedding model source is a HF model ID
         # (not a local path) and no HF_ENDPOINT mirror is set, skip ChromaDB
         # to avoid hanging on model download.
-        model_src = (
-            os.environ.get("EMBEDDING_MODEL_PATH")
-            or os.environ.get("BGE_M3_MODEL_PATH")
-            or "Qwen/Qwen3-Embedding-0.6B"
-        )
-        if "/" in model_src and not os.path.isdir(model_src):
-            # Looks like a HF model ID — need network
+        model_src = self._resolve_model_source()
+        if not self._is_local_model(model_src) and "/" in model_src:
             if not os.environ.get("HF_ENDPOINT"):
-                logger.info(
-                    "EpisodicMemory: no local embedding model found and no HF_ENDPOINT set. "
-                    "Skipping ChromaDB (SQLite-only mode). Set BGE_M3_MODEL_PATH to a local "
-                    "model directory to enable semantic episode search."
-                )
+                self._chroma_status = "skipped: no local embedding model and no HF_ENDPOINT"
                 self._collection = False
+                self._chroma_retry_after = time.time() + 600
+                logger.info(
+                    "EpisodicMemory: no local embedding model found at '%s' and no "
+                    "HF_ENDPOINT set. Skipping ChromaDB (SQLite-only mode). Set "
+                    "BGE_M3_MODEL_PATH to a local model directory to enable "
+                    "semantic episode search.",
+                    model_src,
+                )
                 return
 
         try:
-            import chromadb
-            from chromadb.config import Settings
-            self._client = chromadb.PersistentClient(
-                path=self._chroma_dir, settings=Settings(anonymized_telemetry=False),
-            )
+            from src.chroma_client import make_client
+            self._client = make_client(self._chroma_dir)
             try:
                 self._collection = self._client.get_collection(
                     name=self.COLLECTION_NAME,
@@ -276,23 +357,23 @@ class EpisodicMemory:
                     metadata={"hnsw:space": "cosine"},
                 )
                 logger.info("EpisodicMemory: created ChromaDB collection '%s'", self.COLLECTION_NAME)
+            self._chroma_status = "ready"
         except Exception as e:
+            self._chroma_status = f"unavailable: {e}"
+            self._collection = False
+            self._chroma_retry_after = time.time() + 600
             logger.warning("EpisodicMemory: ChromaDB unavailable (%s). SQLite-only mode.", e)
-            self._collection = False  # Sentinel: don't retry
 
     def _get_ef(self):
         if self._ef is not None:
             return self._ef
         # Reuse the same embedding function pattern as DocumentVectorStore
         from chromadb.api.types import EmbeddingFunction, Documents, Embeddings
+        model_source = self._resolve_model_source()
 
         class _EpisodeEF(EmbeddingFunction):
             def __init__(self2):
-                self2._model_source = (
-                    os.environ.get("EMBEDDING_MODEL_PATH")
-                    or os.environ.get("BGE_M3_MODEL_PATH")
-                    or "Qwen/Qwen3-Embedding-0.6B"
-                )
+                self2._model_source = model_source
                 self2._model = None
                 self2._lock = None
 
@@ -328,112 +409,79 @@ class EpisodicMemory:
 
         Args:
             episode_dict: {
-                "task": {"goal": "...", "type": "..."},
-                "context": {...},
-                "actions": [{...}],
-                "observations": ["...", "..."],
-                "outcome": {"decision": "...", "success": true},
-                "reflection": {"lesson": "...", "avoid": "..."},
-
-                # ── New diagnosis fields (from Reflector) ──
-                "failure_stage": "planner.plan",
-                "insufficiency_type": "plan",
-                "missing_aspects": ["未解释负号物理意义"],
-                "suggested_queries": ["楞次定律 负号"],
-
-                # ── New lesson fields ──
-                "lesson": "遇到推导题要保留公式子问题",
-                "corrected_behavior": "分解时显式检查公式/推导维度",
-                "good_pattern": "Dense 单路就命中了",
-
-                # ── New matching fields ──
-                "question_pattern": "物理公式推导",
-                "keywords": ["库仑定律", "高斯定理"],
+                "question": "...",
+                "route": "reasoning",
+                "sub_questions": [...],
+                "keywords": [...],
+                "rounds": 1,
+                "insufficiency_type": "" | "plan" | "knowledge" | "reasoning",
+                "insight": "缺少反例说明",
+                "fix": "搜索 2NF 部分依赖 反例",
             }
-            session_id: Optional session this episode belongs to.
-            user_id: Optional user identifier for cross-session recall.
-
-        Returns:
-            The generated episode ID (e.g. "ep_001").
+            session_id: Optional session.
+            user_id: Optional user identifier.
         """
-        task = episode_dict.get("task", {})
         ep = Episode(
             id=str(uuid.uuid4())[:12],
-            task_goal=task.get("goal", ""),
-            task_type=task.get("type", ""),
-            context=episode_dict.get("context", {}),
-            actions=episode_dict.get("actions", []),
-            observations=episode_dict.get("observations", []),
-            outcome=episode_dict.get("outcome", {}),
-            reflection=episode_dict.get("reflection", {}),
-            session_id=session_id,
-            user_id=user_id,
-            created_at=time.time(),
-            # New fields
-            failure_stage=episode_dict.get("failure_stage", ""),
-            insufficiency_type=episode_dict.get("insufficiency_type", ""),
-            missing_aspects=episode_dict.get("missing_aspects", []),
-            suggested_queries=episode_dict.get("suggested_queries", []),
-            lesson=episode_dict.get("lesson", ""),
-            corrected_behavior=episode_dict.get("corrected_behavior", ""),
-            good_pattern=episode_dict.get("good_pattern", ""),
-            question_pattern=episode_dict.get("question_pattern", ""),
+            question=episode_dict.get("question", ""),
+            route=episode_dict.get("route", ""),
+            sub_questions=episode_dict.get("sub_questions", []),
             keywords=episode_dict.get("keywords", []),
+            rounds=episode_dict.get("rounds", 0),
+            insufficiency_type=episode_dict.get("insufficiency_type", ""),
+            insight=episode_dict.get("insight", ""),
+            fix=episode_dict.get("fix", ""),
+            user_id=user_id,
+            session_id=session_id,
+            created_at=time.time(),
         )
 
         # 1) SQLite
-        with sqlite3.connect(self._db_path) as conn:
+        with sqlite_connect(self._db_path) as conn:
             conn.execute(
                 """INSERT OR REPLACE INTO episodes
-                   (id, task_goal, task_type, context_json, actions_json,
-                    observations_json, outcome_json, reflection_json,
-                    session_id, user_id, created_at,
-                    failure_stage, insufficiency_type,
-                    missing_aspects_json, suggested_queries_json,
-                    lesson, corrected_behavior, good_pattern,
-                    question_pattern, keywords_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                           ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (id, question, route, sub_questions_json, keywords_json,
+                    rounds, insufficiency_type, insight, fix,
+                    user_id, session_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    ep.id, ep.task_goal, ep.task_type,
-                    json.dumps(ep.context, ensure_ascii=False),
-                    json.dumps(ep.actions, ensure_ascii=False),
-                    json.dumps(ep.observations, ensure_ascii=False),
-                    json.dumps(ep.outcome, ensure_ascii=False),
-                    json.dumps(ep.reflection, ensure_ascii=False),
-                    ep.session_id, ep.user_id, ep.created_at,
-                    # New fields
-                    ep.failure_stage, ep.insufficiency_type,
-                    json.dumps(ep.missing_aspects, ensure_ascii=False),
-                    json.dumps(ep.suggested_queries, ensure_ascii=False),
-                    ep.lesson, ep.corrected_behavior, ep.good_pattern,
-                    ep.question_pattern,
+                    ep.id, ep.question, ep.route,
+                    json.dumps(ep.sub_questions, ensure_ascii=False),
                     json.dumps(ep.keywords, ensure_ascii=False),
+                    ep.rounds, ep.insufficiency_type, ep.insight, ep.fix,
+                    ep.user_id, ep.session_id, ep.created_at,
                 ),
             )
             conn.commit()
 
-        # 2) ChromaDB (best-effort)
+        # 2) Expire old experiences at most once per purge interval.
+        #    Done before the vector write so a purge cannot race the new row.
+        self._maybe_purge()
+
+        # 3) ChromaDB (best-effort)
         try:
             self._ensure_chroma()
-            if self._collection and self._collection is not False:
+            if self._collection is not None and self._collection is not False:
                 search_text = ep._search_text()
                 self._collection.add(
                     ids=[ep.id],
                     documents=[search_text],
                     metadatas=[{
-                        "task_goal": ep.task_goal[:200],
-                        "task_type": ep.task_type,
-                        "session_id": session_id,
+                        "question": ep.question[:200],
+                        "route": ep.route,
                         "user_id": user_id,
-                        "failure_stage": ep.failure_stage,
                         "insufficiency_type": ep.insufficiency_type,
+                        # Numeric timestamp lets future versions filter in Chroma;
+                        # recall still post-filters so legacy rows without this
+                        # key remain compatible.
+                        "created_at": ep.created_at,
                     }],
                 )
         except Exception as e:
             logger.warning("EpisodicMemory: ChromaDB upsert failed (SQLite OK): %s", e)
 
-        logger.info("EpisodicMemory: recorded episode '%s' — '%s'", ep.id, ep.task_goal[:60])
+        logger.info("EpisodicMemory: recorded episode '%s' — '%s'",
+                     ep.id, ep.question[:60])
         return ep.id
 
     def recall(self, query: str, top_k: int = 5,
@@ -453,17 +501,29 @@ class EpisodicMemory:
             List of Episode objects, most relevant first.
         """
         try:
+            self._maybe_purge()
             self._ensure_chroma()
-            if not self._collection or self._collection is False:
+            if self._collection is None or self._collection is False:
                 return []  # ChromaDB unavailable, no semantic recall
 
             where_filter = None
             if user_id:
                 where_filter = {"user_id": user_id}
 
+            # Over-fetch: expired rows (and legacy rows missing the numeric
+            # created_at metadata) are dropped in Python below, so ask for
+            # more candidates than we intend to return.
+            try:
+                available = self._collection.count()
+            except Exception:
+                available = top_k * 4
+            if available <= 0:
+                return []
+            n_results = min(max(top_k * 4, top_k), available)
+
             results = self._collection.query(
                 query_texts=[query],
-                n_results=top_k,
+                n_results=n_results,
                 where=where_filter,
                 include=["metadatas", "distances"],
             )
@@ -472,24 +532,104 @@ class EpisodicMemory:
                 logger.debug("EpisodicMemory: no episodes found for '%s'", query[:60])
                 return []
 
-            episodes = []
-            with sqlite3.connect(self._db_path) as conn:
+            cutoff = self._cutoff()
+            episodes: list[Episode] = []
+            skipped = 0
+            with sqlite_connect(self._db_path) as conn:
                 for ep_id in ids:
                     row = conn.execute(
                         "SELECT * FROM episodes WHERE id = ?", (ep_id,),
                     ).fetchone()
-                    if row:
-                        episodes.append(Episode.from_row(row))
+                    if not row:
+                        continue
+                    ep = Episode.from_row(row)
+                    if self._is_expired(ep, cutoff):
+                        skipped += 1
+                        continue
+                    episodes.append(ep)
+                    if len(episodes) >= top_k:
+                        break
 
-            logger.info("EpisodicMemory: recalled %d episodes for '%s'", len(episodes), query[:60])
+            logger.info(
+                "EpisodicMemory: recalled %d episodes for '%s'%s",
+                len(episodes), query[:60],
+                f" ({skipped} expired skipped)" if skipped else "",
+            )
             return episodes
         except Exception as e:
             logger.warning("EpisodicMemory: recall failed: %s", e)
             return []
 
+    # ── Retention ───────────────────────────────────────────────────────
+
+    def _maybe_purge(self) -> int:
+        """Purge at most once per configured interval. Never raises."""
+        try:
+            return self.purge_expired()
+        except Exception as e:
+            logger.warning("EpisodicMemory: lazy purge failed: %s", e)
+            return 0
+
+    def purge_expired(self, force: bool = False) -> int:
+        """Delete episodes older than the TTL from SQLite and Chroma.
+
+        Args:
+            force: ignore the purge interval (manual maintenance calls).
+
+        Returns:
+            Number of episodes removed.
+        """
+        if self._ttl_days <= 0:
+            return 0
+        now = time.time()
+        if (not force and self._purge_interval > 0
+                and now - self._last_purge < self._purge_interval):
+            return 0
+        self._last_purge = now
+        cutoff = now - self._ttl_days * 86400
+
+        with sqlite_connect(self._db_path) as conn:
+            ids = [
+                r[0] for r in conn.execute(
+                    "SELECT id FROM episodes "
+                    "WHERE created_at IS NULL OR CAST(created_at AS REAL) < ?",
+                    (cutoff,),
+                ).fetchall()
+            ]
+
+        if not ids:
+            logger.debug("EpisodicMemory: no expired episodes (ttl=%dd)", self._ttl_days)
+            return 0
+
+        # Delete the vectors first. If that fails while Chroma is supposed to
+        # be active, keep the SQLite rows too: deleting only one side would
+        # leave orphan vectors that keep occupying recall candidates.
+        try:
+            self._ensure_chroma()
+            if self._collection is not None and self._collection is not False:
+                self._collection.delete(ids=ids)
+        except Exception as e:
+            logger.warning(
+                "EpisodicMemory: Chroma delete failed; keeping %d expired rows "
+                "for the next purge: %s", len(ids), e,
+            )
+            return 0
+
+        with sqlite_connect(self._db_path) as conn:
+            conn.executemany(
+                "DELETE FROM episodes WHERE id = ?", [(i,) for i in ids],
+            )
+            conn.commit()
+
+        logger.info(
+            "EpisodicMemory: purged %d expired episodes (ttl=%dd)",
+            len(ids), self._ttl_days,
+        )
+        return len(ids)
+
     def get(self, episode_id: str) -> Episode | None:
         """Retrieve a single episode by ID."""
-        with sqlite3.connect(self._db_path) as conn:
+        with sqlite_connect(self._db_path) as conn:
             row = conn.execute(
                 "SELECT * FROM episodes WHERE id = ?", (episode_id,),
             ).fetchone()
@@ -497,18 +637,51 @@ class EpisodicMemory:
                 return Episode.from_row(row)
         return None
 
-    def list(self, task_type: str = "", user_id: str = "",
+    def update(self, episode_id: str, **fields):
+        """Update specific fields of an existing episode. SQLite-only (ChromaDB is append-only).
+
+        Supported fields: insight, fix, insufficiency_type, rounds, keywords.
+        """
+        allowed = {"insight", "fix", "insufficiency_type", "rounds", "keywords"}
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return
+
+        set_clauses = []
+        params: list = []
+        for k, v in updates.items():
+            if k == "keywords":
+                set_clauses.append("keywords_json = ?")
+                params.append(json.dumps(v, ensure_ascii=False))
+            else:
+                set_clauses.append(f"{k} = ?")
+                params.append(v)
+        params.append(episode_id)
+
+        with sqlite_connect(self._db_path) as conn:
+            conn.execute(
+                f"UPDATE episodes SET {', '.join(set_clauses)} WHERE id = ?",
+                params,
+            )
+            conn.commit()
+        logger.info("EpisodicMemory: updated episode '%s' — %s", episode_id, list(updates.keys()))
+
+    def list(self, route: str = "", user_id: str = "",
              limit: int = 20) -> list[Episode]:
-        """List recent episodes, optionally filtered by task_type and/or user_id."""
-        with sqlite3.connect(self._db_path) as conn:
+        """List recent, non-expired episodes, optionally filtered by route/user."""
+        with sqlite_connect(self._db_path) as conn:
             conditions = []
             params: list = []
-            if task_type:
-                conditions.append("task_type = ?")
-                params.append(task_type)
+            if route:
+                conditions.append("route = ?")
+                params.append(route)
             if user_id:
                 conditions.append("user_id = ?")
                 params.append(user_id)
+            cutoff = self._cutoff()
+            if cutoff:
+                conditions.append("created_at IS NOT NULL AND CAST(created_at AS REAL) >= ?")
+                params.append(cutoff)
             where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
             params.append(limit)
             rows = conn.execute(
@@ -519,25 +692,36 @@ class EpisodicMemory:
 
     def delete(self, episode_id: str):
         """Delete an episode from both stores."""
-        with sqlite3.connect(self._db_path) as conn:
+        with sqlite_connect(self._db_path) as conn:
             conn.execute("DELETE FROM episodes WHERE id = ?", (episode_id,))
             conn.commit()
         try:
             self._ensure_chroma()
-            if self._collection and self._collection is not False:
+            if self._collection is not None and self._collection is not False:
                 self._collection.delete(ids=[episode_id])
         except Exception as e:
             logger.warning("EpisodicMemory: ChromaDB delete failed for '%s': %s", episode_id, e)
         logger.info("EpisodicMemory: deleted episode '%s'", episode_id)
 
     def stats(self) -> dict:
-        """Get episode count and type distribution."""
-        with sqlite3.connect(self._db_path) as conn:
+        """Get episode count, route distribution, and retention status."""
+        with sqlite_connect(self._db_path) as conn:
             total = conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
-            types = conn.execute(
-                "SELECT task_type, COUNT(*) FROM episodes GROUP BY task_type"
+            routes = conn.execute(
+                "SELECT route, COUNT(*) FROM episodes GROUP BY route"
             ).fetchall()
+            cutoff = self._cutoff()
+            expired = 0
+            if cutoff:
+                expired = conn.execute(
+                    "SELECT COUNT(*) FROM episodes "
+                    "WHERE created_at IS NULL OR CAST(created_at AS REAL) < ?",
+                    (cutoff,),
+                ).fetchone()[0]
         return {
             "total_episodes": total,
-            "by_type": {t[0] or "(none)": t[1] for t in types},
+            "by_route": {r[0] or "(none)": r[1] for r in routes},
+            "ttl_days": self._ttl_days,
+            "expired_pending_purge": expired,
+            "chroma": self._chroma_status,
         }

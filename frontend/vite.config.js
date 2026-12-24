@@ -14,6 +14,13 @@ export default defineConfig({
         target: 'http://127.0.0.1:7860',
         changeOrigin: true,
       },
+      // Page/figure images are served by FastAPI at /storage/images/*.
+      // Without this, dev-mode <img src="/storage/..."> hits Vite and the
+      // browser gets index.html instead of an image, so citations look missing.
+      '/storage': {
+        target: 'http://127.0.0.1:7860',
+        changeOrigin: true,
+      },
     },
   },
   build: {

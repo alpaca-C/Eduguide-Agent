@@ -117,22 +117,37 @@ def _wrap_with_hooks(name: str, func: ToolFunc) -> ToolFunc:
     return wrapped
 
 
-def register_tool(name: str, description: str, func: ToolFunc):
-    """Register a tool for the agent to use. Wraps with harness hooks."""
+def register_tool(name: str, description: str, func: ToolFunc,
+                  llm_visible: bool = True):
+    """Register a tool for the agent to use. Wraps with harness hooks.
+
+    ``llm_visible=False`` keeps the tool callable from code (e.g. the
+    ``rag_skill`` wrapper dispatching to raw retrieval) while hiding it from
+    every prompt/tool list the LLM sees. One capability, one entry point.
+    """
     _tool_registry[name] = {
         "name": name,
         "description": description,
         "func": _wrap_with_hooks(name, func),
+        "llm_visible": llm_visible,
     }
 
 
 def get_tool_registry() -> dict:
-    """Get all registered tools."""
+    """Get all registered tools, including internal (non-LLM) ones."""
     return dict(_tool_registry)
 
 
+def get_llm_tools() -> dict:
+    """Registered tools that may be shown to the LLM."""
+    return {
+        name: info for name, info in _tool_registry.items()
+        if info.get("llm_visible", True)
+    }
+
+
 def get_tools_for_llm() -> list[dict]:
-    """Get tools in OpenAI function-calling format for LangChain bind_tools."""
+    """Get LLM-visible tools in OpenAI function-calling format."""
     return [
         {
             "type": "function",
@@ -152,4 +167,5 @@ def get_tools_for_llm() -> list[dict]:
             },
         }
         for name, info in _tool_registry.items()
+        if info.get("llm_visible", True)
     ]

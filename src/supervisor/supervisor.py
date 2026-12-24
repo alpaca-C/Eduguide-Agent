@@ -24,6 +24,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from ..skills.skill_base import SkillInput, SkillOutput
 from ..skills import SkillRegistry, SkillMeta
 from ..config import Configuration
+from ..harness import invoke_llm
 from ..prompts.supervisor import SUPERVISOR_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,8 @@ class SupervisorOutput:
     rounds: int = 0
     tool_calls: int = 0
     route: str = ""
+    images: list = field(default_factory=list)
+    books_used: list[str] = field(default_factory=list)
 
 
 class Supervisor:
@@ -106,10 +109,15 @@ class Supervisor:
         )
         try:
             llm = self._get_llm()
-            resp = await llm.ainvoke([
-                SystemMessage(content=prompt),
-                HumanMessage(content="请选择技能。"),
-            ])
+            # Route through harness so this call is logged/counted like every
+            # other LLM call in the request (and respects the request budget).
+            resp = await invoke_llm(
+                llm,
+                [SystemMessage(content=prompt),
+                 HumanMessage(content="请选择技能。")],
+                agent_name="Supervisor",
+                model=self._config.llm_model_id,
+            )
             text = resp.content if hasattr(resp, "content") else str(resp)
             m = re.search(r'\{.*\}', text, re.DOTALL)
             if m:
@@ -229,4 +237,6 @@ class Supervisor:
             rounds=result.rounds,
             tool_calls=len(result.tool_calls),
             route=result.route,
+            images=getattr(result, "images", []) or [],
+            books_used=getattr(result, "books_used", []) or [],
         )

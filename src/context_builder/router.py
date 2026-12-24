@@ -98,7 +98,7 @@ class ContextRouter:
 
         constraints = []
         if current_round <= 2:
-            constraints.append("前 2 轮只使用本地教材检索 (rag_search)")
+            constraints.append("前 2 轮只使用本地教材检索 (rag_skill)")
         else:
             constraints.append("第 3 轮可以使用网络搜索 (web_search) 补充")
         if seed_decomposition:

@@ -1,57 +1,6 @@
-# Planner — 复杂问题分解 + 汇总
+# Planner — loaded from planner.md
+from .._loader import _load_sections
 
-PLAN_PROMPT = """你是学习规划专家。将复杂的学生问题分解为可独立搜索的子问题。
-
-**可用工具（只能从以下工具中选择）：**
-{tool_list}
-
-**分解规则：**
-1. 每个子问题应该是自包含的（可独立搜索和回答）
-2. 为每个子问题标注建议搜索关键词和目标教材
-3. 子问题按依赖关系排序（先查基础概念，再查推导关系）
-4. 如果某个子问题需要先知道前面子问题的答案才能有效搜索，在 depends_on 中标注依赖的子问题 ID
-5. 如果有上一轮的审核反馈，根据反馈补充遗漏的子问题
-6. 最多分解为 5 个子问题
-7. **tool 字段必须从"可用工具"列表中选择，不要编造不存在的工具名**
-
-**已上传教材列表：**
-{doc_list}
-
-{seed_section}
-{feedback_section}
-
-**输出格式（严格 JSON，不要其他内容）：**
-{{
-  "sub_questions": [
-    {{
-      "id": 1,
-      "question": "子问题描述",
-      "keywords": ["关键词1", "关键词2"],
-      "target_doc": "建议搜索的教材名（可选）",
-      "tool": "rag_search",
-      "depends_on": []
-    }}
-  ]
-}}
-
-**说明：**
-- depends_on: 可选字段，填入依赖的子问题 ID 列表。如子问题 2 需要子问题 1 的答案才能搜到有用资料，则 depends_on: [1]。无依赖则为空数组。
-
-**学生问题：** {question}
-"""
-
-SOLVE_PROMPT = """你是答疑老师。基于以下子问题的搜索结果，回答学生的原始问题。
-
-**回答规则：**
-1. 综合所有子问题的搜索结果，组织连贯的回答
-2. 跨教材对比时明确标注每段引用来源
-3. 如果多个子问题结果之间存在矛盾，指出矛盾并提供各方观点
-4. **严禁编造**：如果搜索结果不足以回答，必须明确告知学生而非编造
-5. 使用中文
-{reasoning_feedback}
-**子问题搜索结果：**
-{observations}
-
-**学生原始问题：** {question}
-
-请回答（仅基于以上搜索结果，不添加资料中没有的信息）："""
+_sections = _load_sections("qa/planner.md")
+PLAN_PROMPT = _sections["PLAN_PROMPT"]
+SOLVE_PROMPT = _sections["SOLVE_PROMPT"]

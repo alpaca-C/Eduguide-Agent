@@ -15,6 +15,21 @@ const routes = [
     name: 'docs',
     component: () => import('@/components/DocsPage.vue'),
   },
+  {
+    path: '/videos',
+    name: 'videos',
+    component: () => import('@/components/VideoPage.vue'),
+  },
+  {
+    path: '/quiz',
+    name: 'quiz',
+    component: () => import('@/components/QuizPage.vue'),
+  },
+  {
+    path: '/practice',
+    name: 'practice',
+    component: () => import('@/components/PracticePage.vue'),
+  },
 ]
 
 export default createRouter({

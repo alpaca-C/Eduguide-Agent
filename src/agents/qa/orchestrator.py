@@ -1,37 +1,41 @@
-# QA Orchestrator — 3-tier routing with conversation memory
+# QA Orchestrator — 3-tier routing by task type (not difficulty)
 #
-# Rewriter runs first (normalizes question for better classification),
-# then Router classifies by task structure (parallel→moderate, sequential→complex).
-# Moderate uses concurrent RAG (asyncio.gather). Complex unchanged.
+# Rewriter + Router run concurrently. Router classifies by task structure:
+#   reasoning   → DirectSolver (concurrent RAG + synthesize)
+#   calculating → Planner→Solver (merge only when multiple sub-questions)
 #
-# Tier 0: trivial  → direct answer (1 LLM)
-# Tier 1: moderate → DirectSolver (concurrent RAG + synthesize)
-# Tier 2: complex  → Planner→Executor→Reflector loop (≤3 rounds)
+# Tier 0: trivial     → direct answer (1 LLM)
+# Tier 1: reasoning   → DirectSolver (concurrent RAG + synthesize)
+# Tier 2: calculating → Planner→Solver (merge only when multiple sub-questions)
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 
 from ...config import Configuration
-from ...tools import ToolResult, get_tool_registry
 from ...context_builder import ContextRouter  # deprecated, kept for fallback
 from ...context_builder.schema import StructuredPrompt
-
+from ...harness import budget_exempt, budget_exhausted
+from ...tools.doc_scope import build_doc_catalog, resolve_doc_scope
+from .executor import Executor
+from .planner import Planner
+from .query_rewriter import QueryRewriter
 from .router import QuestionRouter
 from .solver import DirectSolver
-from .planner import Planner
-from .executor import Executor
-from .reflector import Reflector
-from .query_rewriter import QueryRewriter
 
 logger = logging.getLogger(__name__)
 
-MAX_COMPLEX_ROUNDS = 3
-MAX_INLINE_FIXES = 2      # Max inline knowledge/reasoning fixes per complex round
 MAX_HISTORY_CHARS = 4000  # Max chars of chat_history to inject into prompts
 COMPRESS_THRESHOLD = 12   # Messages before compressing older ones into summary
-MAX_OBS_CHARS = 6000      # Max chars of accumulated observations
+
+# Comparison questions used to be forced onto rag_fullsearch (CE rerank) before
+# even trying the fast dense path.  That made every "A 和 B 有什么区别" pay the
+# Cross-Encoder on all sub-queries.  Default now is fast-first: full search is
+# reserved for explicit requests / dissatisfaction feedback.
+# Set RAG_FORCE_FULL_COMPARISON=1 to restore the old behaviour.
+FORCE_FULL_ON_COMPARISON = os.getenv("RAG_FORCE_FULL_COMPARISON", "0") == "1"
 
 
 class QASystem:
@@ -44,10 +48,12 @@ class QASystem:
         self._solver = DirectSolver(config, gssc_pipeline=gssc_pipeline)
         self._planner = Planner(config)
         self._executor = Executor(config)
-        self._reflector = Reflector(config)
         self._rewriter = QueryRewriter(config)  # runs before Router for all questions
         self._gssc = gssc_pipeline        # GSSC Gather→Select→Structure→Compress
         self._ctx_router = ContextRouter()  # deprecated, fallback when GSSC unavailable
+        if rag_skill is None:
+            from ...tools.rag_retrieval import get_rag_strategy
+            rag_skill = get_rag_strategy()
         self._rag_skill = rag_skill
         self._memory = memory_manager      # MemoryManager, for _record_episode()
 
@@ -61,59 +67,198 @@ class QASystem:
         tutor_mode: bool = False,       # ignored — routing done by Supervisor
         session_id: str = "",
         user_id: str = "",              # for episodic memory recording
+        structured_prompt: StructuredPrompt | None = None,
+        attachments: list | None = None,       # session-scoped working memory
+        attachment_context: str = "",          # pre-built attachment evidence
     ) -> dict:
         """Main entry point. Returns {reply, rounds, tool_calls, route}.
 
-        Flow: Rewriter (normalize) → Router (classify) → dispatch.
+        Flow: GSSC (once) → Rewriter (normalize) → Router (classify) → dispatch.
+
+        ``structured_prompt`` may be supplied by the caller (e.g. Supervisor).
+        When omitted, GSSC runs exactly once here and every agent this request
+        receives the same object — no per-agent rebuilds.
         """
         self._user_id = user_id  # stored for _record_episode in sub-paths
+        # Attachments are working memory only. While they are in play we do
+        # not write an episode: a cross-session experience must never encode
+        # content the user only attached for this conversation.
+        self._suppress_episodes = bool(attachments)
+        self._has_attachments = bool(attachments)
+
+        # ── ⓪ GSSC context: build once, share with every agent ──────
+        structured = structured_prompt
+        if structured is None:
+            structured = await self._build_structured(
+                question, memory_context, session_id,
+                difficulty="", current_round=1,
+            )
+
+        # Keep session attachment evidence out of the shared GSSC context.
+        # Pass it separately to calculating's Planner and the final synthesis.
+
         # Build legacy history_ctx
         if memory_context is not None and hasattr(memory_context, 'history_context'):
             history_ctx = memory_context.history_context
         else:
             history_ctx = self._build_history_context(chat_history)
 
+        # Catalog is request-scoped: one cheap listing, shared by the Router
+        # prompt and the later scope resolver.
+        doc_catalog = build_doc_catalog(owner_id=user_id)
+
         # ── ① Rewriter + Router: run concurrently (no dependency) ──
         # Router classifies without rewriter keywords — the question + GSSC
         # context + history is sufficient. Rewriter keywords still feed into
-        # moderate path's RAG search.
+        # reasoning path's RAG search.
         rewriter_task = self._run_rewriter(
             question, history_ctx, memory_context, session_id,
+            structured_prompt=structured,
         )
         router_task = self._route_question(
             question, history_ctx, memory_context, session_id,
+            structured_prompt=structured, doc_catalog=doc_catalog,
         )
         normalized_queries, route_result = await asyncio.gather(
             rewriter_task, router_task,
         )
-        difficulty = route_result.metadata.get("difficulty", "moderate")
+        difficulty = route_result.metadata.get("difficulty", "reasoning")
+
+        # Resolve the book scope once, before any branch runs.  Explicit UI
+        # selection wins; otherwise the Router's target_docs are validated
+        # against the catalog; then exact book names in the question.  A
+        # request with no signal still searches every indexed book.
+        scope = resolve_doc_scope(
+            question, doc_filter,
+            route_result.metadata.get("target_docs", []),
+            doc_catalog,
+        )
+        if scope.docs:
+            doc_filter = scope.docs
+            logger.info(
+                "[QA] doc scope: %s (source=%s, rejected=%s)",
+                sorted(scope.docs), scope.source, list(scope.rejected),
+            )
+        elif scope.rejected:
+            logger.info("[QA] doc scope: all (ignored=%s)", list(scope.rejected))
+
+        def _with_scope(result: dict) -> dict:
+            """Attach the effective book scope to the answer payload.
+
+            The API layer forwards this to the UI so "本次检索范围" reflects
+            what the retrieval layer actually filtered on, not what the user
+            typed.
+            """
+            if scope.docs:
+                result.setdefault("books_used", sorted(scope.docs))
+            return result
+
+        # A question that comes with attachments is never a pure greeting:
+        # direct_answer() does not see the attachment context.
+        if attachments and difficulty == "trivial":
+            logger.info("Attachments present → forcing reasoning path for '%s'", question[:40])
+            difficulty = "reasoning"
+
+        # ── Pre-flight: dissatisfaction detection ────────────────
+        # Short follow-ups like "再详细一点" / "没听懂" are feedback on the
+        # previous answer, not new questions. Escalate: mark query → fullsearch,
+        # let Router re-classify the follow-up with history context.
+        # No longer force calculating — reasoning-type questions should stay
+        # in reasoning path with fullsearch, not go through Planner→Solver.
+        history_for_detect = chat_history or []
+        if not history_for_detect and memory_context is not None:
+            history_for_detect = getattr(memory_context, 'chat_history', []) or []
+        is_dissatisfied, prev_question = self._detect_dissatisfaction(
+            question, history_for_detect,
+        )
+        if is_dissatisfied and prev_question:
+            logger.info(
+                "Dissatisfaction detected: '%s' → marking '%s' as unsatisfied (auto fullsearch)",
+                question[:40], prev_question[:40],
+            )
+            if self._rag_skill:
+                self._rag_skill.mark_unsatisfied(
+                    prev_question, session_id, owner_id=user_id,
+                )
+            # Retroactively update previous episode — "成功" was premature.
+            # Skipped with attachments: this turn must not touch cross-session
+            # memory at all.
+            if not attachments and self._memory and self._memory.episodic:
+                prev_eps = self._memory.episodic.recall(
+                    prev_question, top_k=1, user_id=user_id,
+                )
+                if prev_eps:
+                    self._memory.episodic.update(
+                        prev_eps[0].id,
+                        insight=f"用户反馈不满意: {question}",
+                        insufficiency_type="knowledge",
+                    )
+            # Router already classified the follow-up — it will see history
+            # context and should classify as reasoning (not trivial).
+            # The mark_unsatisfied above ensures fullsearch on re-search.
 
         # Trivial: direct answer
         if difficulty == "trivial":
             reply = await self._router.direct_answer(question, history_ctx=history_ctx)
             self._record_episode(question, "trivial", [], 0, True, session_id=session_id)
-            return {"reply": reply, "rounds": 0, "tool_calls": [], "route": "trivial"}
+            return _with_scope(
+                {"reply": reply, "rounds": 0, "tool_calls": [], "route": "trivial"}
+            )
 
-        # Router decomposition → moderate execution plan / complex seed
+        # Router decomposition → reasoning execution plan / calculating seed
         decomposition = route_result.metadata.get("decomposition", [])
 
-        # Moderate: concurrent RAG
-        if difficulty == "moderate":
-            return await self._handle_moderate(
+        # ── Query type detection: single-fact vs comparison ──────
+        # Comparisons no longer force the full path by themselves: the fast
+        # dense path (plus per-book quota) handles most of them, and full
+        # search is entered only when the caller knows it is needed — explicit
+        # "查全一点" requests or dissatisfaction follow-ups.
+        # RAG_FORCE_FULL_COMPARISON=1 restores the previous always-full
+        # behaviour.
+        query_type = self._detect_query_type(question, decomposition)
+        force_fullsearch = (
+            FORCE_FULL_ON_COMPARISON
+            and query_type == "comparison"
+            and difficulty == "reasoning"
+        )
+        if query_type == "comparison" and difficulty == "reasoning":
+            logger.info(
+                "Query type: comparison → %s for '%s'",
+                "forcing rag_fullsearch" if force_fullsearch else "fast search first "
+                "(auto-escalates to full on dissatisfaction)",
+                question[:50],
+            )
+
+        # Reasoning: concurrent RAG → synthesize
+        if difficulty == "reasoning":
+            return _with_scope(await self._handle_reasoning(
                 question, doc_filter, chat_history,
                 decomposition=decomposition,
                 normalized_queries=normalized_queries,
                 history_ctx=history_ctx,
                 memory_context=memory_context,
                 session_id=session_id,
-            )
+                force_fullsearch=force_fullsearch,
+                tool_hint=route_result.metadata.get("tool_hint", ""),
+                structured_prompt=structured,
+                has_attachments=bool(attachments),
+                attachment_context=attachment_context,
+                doc_catalog=doc_catalog,
+            ))
 
-        # Complex: Planner pipeline (unchanged, seed_decomposition preserved)
-        return await self._handle_complex(question, doc_filter, chat_history,
-                                          seed_decomposition=decomposition,
-                                          history_ctx=history_ctx,
-                                          memory_context=memory_context,
-                                          session_id=session_id)
+        # Calculating: Planner → Solver (merge only for multiple steps)
+        calc_reason = "dissatisfied" if is_dissatisfied else "router"
+        logger.info("[QA] → calculating (reason=%s)", calc_reason)
+        return _with_scope(await self._handle_calculating(
+            question, doc_filter, chat_history,
+            seed_decomposition=decomposition,
+            history_ctx=history_ctx,
+            memory_context=memory_context,
+            session_id=session_id,
+            structured_prompt=structured,
+            attachment_context=attachment_context,
+            doc_catalog=doc_catalog,
+        ))
 
     # ── GSSC context builder helpers ───────────────────────────────
 
@@ -123,7 +268,12 @@ class QASystem:
         feedback: str = "", planner_output=None, search_results=None,
         current_answer: str = "",
     ) -> StructuredPrompt | None:
-        """Run GSSC pipeline to build structured context. Returns None if GSSC unavailable."""
+        """Build the request-level GSSC context.
+
+        Called once per answer() and shared by Rewriter / Router / Solver /
+        Planner / Executor. Returns None when GSSC is unavailable (agents then
+        fall back to their legacy ContextRouter paths).
+        """
         if self._gssc is None:
             return None
         try:
@@ -144,15 +294,17 @@ class QASystem:
 
     async def _run_rewriter(
         self, question: str, history_ctx: str, memory_context=None, session_id: str = "",
+        structured_prompt: StructuredPrompt | None = None,
     ) -> list[str]:
-        """Run QueryRewriter before Router. Returns 3-5 normalized search keywords."""
+        """Run QueryRewriter before Router. Returns 3-5 normalized search keywords.
+
+        ``structured_prompt`` is the request-level GSSC context built in
+        answer() — shared by all agents instead of rebuilt per agent.
+        """
         try:
-            rewriter_structured = await self._build_structured(
-                question, memory_context, session_id, difficulty="", current_round=0,
-            )
             keywords = await self._rewriter.rewrite(
                 question, history=history_ctx,
-                structured_prompt=rewriter_structured,
+                structured_prompt=structured_prompt,
             )
             logger.info("Rewriter: '%s' → %d keywords: %s",
                          question[:50], len(keywords), keywords)
@@ -163,16 +315,16 @@ class QASystem:
 
     async def _route_question(
         self, question: str, history_ctx: str, memory_context=None, session_id: str = "",
+        structured_prompt: StructuredPrompt | None = None,
+        doc_catalog: list[str] | None = None,
     ):
         """Classify difficulty using GSSC (preferred) or legacy ContextRouter."""
-        structured = await self._build_structured(
-            question, memory_context, session_id, difficulty="", current_round=0,
-        )
-        if structured is not None:
+        if structured_prompt is not None:
             return await self._router.run(self._mk_input(
                 question=question,
                 chat_history=history_ctx,
-                structured_prompt=structured,
+                structured_prompt=structured_prompt,
+                doc_catalog=doc_catalog or [],
             ))
         # Legacy fallback
         router_ctx = self._ctx_router.build_router(question, memory_context)
@@ -180,7 +332,63 @@ class QASystem:
             question=question,
             chat_history=history_ctx,
             router_context=router_ctx,
+            doc_catalog=doc_catalog or [],
         ))
+
+    # ── Dissatisfaction detection ──────────────────────────────────
+
+    # Patterns that signal the user is NOT asking a new question but
+    # expressing dissatisfaction with the previous answer.
+    _DISSATISFACTION_PATTERNS: list[str] = [
+        "再详细",  "详细一点",  "再细一点",  "更详细",  "具体一点",
+        "没听懂",  "没明白",    "不太懂",    "不太明白", "不清楚",
+        "再说一遍","重新讲",    "再解释",    "重新解释",
+        "能详细",  "能具体",    "能再讲",    "能再说明",
+        "太简略",  "太简单",    "不够详细",  "不够清楚",
+        "能详细",  "能具体",    "能再讲",    "能再说明",
+        "太简略",  "太简单",    "不够详细",  "不够清楚",
+        "举个例子","举例说明",  "比如",      "具体说说",
+        "还有吗",  "还有别的",  "继续说",    "继续",
+        "展开",    "展开讲讲",  "深入",      "深入一点",
+    ]
+
+    @staticmethod
+    def _detect_dissatisfaction(
+        question: str,
+        chat_history: list[dict] | None = None,
+    ) -> tuple[bool, str]:
+        """Detect if this question is a dissatisfaction signal on previous answer.
+
+        Returns (is_dissatisfied, previous_user_question).
+        Only returns True when there is a previous user question in chat_history
+        to mark as unsatisfied — standalone "展开" with no history is just a
+        normal new question.
+        """
+        q = question.strip()
+        if not q or len(q) > 30:
+            # Long questions are likely real new questions, not feedback signals
+            return False, ""
+
+        # Check if question matches any dissatisfaction pattern
+        is_signal = any(p in q for p in QASystem._DISSATISFACTION_PATTERNS)
+        if not is_signal:
+            return False, ""
+
+        # Must have prior conversation to be a follow-up
+        if not chat_history:
+            return False, ""
+
+        # Extract the most recent user question from chat history
+        prev_q = ""
+        for msg in reversed(chat_history):
+            if msg.get("role") == "user":
+                prev_q = msg.get("content", "").strip()
+                break
+
+        if not prev_q or prev_q == q:
+            return False, ""
+
+        return True, prev_q
 
     # ── History context builder ────────────────────────────────────
 
@@ -237,9 +445,42 @@ class QASystem:
         topics = "；".join(q[:60] for q in questions[-5:])
         return f"之前讨论过：{topics}"
 
-    # ── Moderate path ─────────────────────────────────────────────
+    # ── Query type detection ─────────────────────────────────────
 
-    async def _handle_moderate(
+    _COMPARISON_PATTERNS: list[str] = [
+        "区别",  "对比",  "异同",   "比较",  "不同",
+        "相同点", "优缺点", "差异",  "分别",  "各自",
+        "哪个更", "哪种更", "哪一个", "有什么不同", "有什么异同",
+        " vs ",   "VS ",   "versus", "相比之下", "相较",
+        "区别和联系", "异同点", "相较而言",
+    ]
+
+    @staticmethod
+    def _detect_query_type(question: str, decomposition: list | None = None) -> str:
+        """Detect question type: 'single' (one concept) or 'comparison' (multiple concepts).
+
+        Informational only: both types start on the fast dense path.  The type
+        is logged so latency/quality investigations can tell comparisons apart,
+        and ``RAG_FORCE_FULL_COMPARISON=1`` can still pin comparisons to full
+        search for A/B experiments.
+
+        Returns 'single' or 'comparison'.
+        """
+        q = question
+        if any(p in q for p in QASystem._COMPARISON_PATTERNS):
+            return "comparison"
+
+        # Also check decomposition if available
+        if decomposition:
+            decomp_text = " ".join(str(d) for d in decomposition)
+            if any(p in decomp_text for p in QASystem._COMPARISON_PATTERNS):
+                return "comparison"
+
+        return "single"
+
+    # ── Reasoning path ─────────────────────────────────────────────
+
+    async def _handle_reasoning(
         self, question: str, doc_filter: set[str] | None,
         chat_history: list[dict] | None,
         decomposition: list[str] | None = None,
@@ -247,6 +488,12 @@ class QASystem:
         history_ctx: str = "",
         memory_context=None,
         session_id: str = "",
+        force_fullsearch: bool = False,   # comparison queries → rag_fullsearch
+        tool_hint: str = "",              # Router's retrieval-tool suggestion
+        structured_prompt: StructuredPrompt | None = None,
+        has_attachments: bool = False,    # allow synthesis w/o textbook hits
+        attachment_context: str = "",     # session evidence, synthesis only
+        doc_catalog: list[str] | None = None,
     ) -> dict:
         """Single-pass concurrent RAG → synthesize. Escalates on empty results."""
         tool_call_log: list[dict] = []
@@ -256,6 +503,12 @@ class QASystem:
             chat_history=chat_history, history_ctx=history_ctx,
             decomposition=decomposition or [],
             normalized_queries=normalized_queries or [],
+            force_fullsearch=force_fullsearch,
+            tool_hint=tool_hint,
+            structured_prompt=structured_prompt,
+            has_attachments=has_attachments,
+            attachment_context=attachment_context,
+            owner_id=getattr(self, "_user_id", ""),
         ))
         if not result.success:
             return {"reply": f"处理出错: {result.error}", "rounds": 1,
@@ -265,313 +518,235 @@ class QASystem:
         tool_call_log.extend(meta.get("tool_calls", []))
 
         if meta.get("route") == "done":
-            self._record_episode(question, "moderate", tool_call_log, 1,
-                                 True, session_id=session_id)
+            self._record_episode(question, "reasoning", tool_call_log, 1,
+                                 True, session_id=session_id,
+                                 keywords_used=normalized_queries)
             return {"reply": meta["reply"], "rounds": 1,
-                    "tool_calls": tool_call_log, "route": "moderate"}
+                    "tool_calls": tool_call_log, "route": "reasoning",
+                    "images": meta.get("images", [])}
 
-        # Empty or insufficient results → escalate to complex
-        logger.info("[QA] moderate escalated to complex (empty results)")
-        return await self._handle_complex(question, doc_filter, chat_history,
+        # Empty or insufficient results → escalate to calculating
+        logger.info("[QA] -> calculating (reason=escalated empty results)")
+        return await self._handle_calculating(question, doc_filter, chat_history,
                                           seed_decomposition=decomposition or [],
                                           history_ctx=history_ctx,
                                           memory_context=memory_context,
-                                          session_id=session_id)
+                                          session_id=session_id,
+                                          structured_prompt=structured_prompt,
+                                          attachment_context=attachment_context,
+                                          doc_catalog=doc_catalog)
 
     # ── Complex path ──────────────────────────────────────────────
 
-    async def _handle_complex(
+    async def _handle_calculating(
         self, question: str, doc_filter: set[str] | None,
         chat_history: list[dict] | None,
         seed_decomposition: list[str] | None = None,
         history_ctx: str = "",
         memory_context=None,
         session_id: str = "",
+        structured_prompt: StructuredPrompt | None = None,
+        attachment_context: str = "",
+        doc_catalog: list[str] | None = None,
     ) -> dict:
-        """Planner → Executor → Reflector loop with conversation context.
+        """Planner → Solver, with a single merge call only when needed.
 
-        Args:
-            seed_decomposition: Optional initial sub-questions from Router.
-            history_ctx: Pre-computed context (legacy path).
-            memory_context: MemoryContext from MemoryManager.recall().
-            session_id: Current session for GSSC Gatherer.
+        The old Planner→Solver→Reflector loop cost a third LLM call on every
+        request. The math evaluation showed the Reflector's verdict almost
+        never changed the answer; its real contribution was answer formatting.
+        A single sub-question now returns the Solver's conclusion directly.
+        Multiple sub-questions (or session attachments) get one Planner.solve()
+        merge call, but no sufficiency verdict and no second round.
         """
         if not history_ctx:
             history_ctx = self._build_history_context(chat_history)
         tool_call_log: list[dict] = []
-        feedback = ""
-        last_answer = ""
-        all_obs_text = ""  # Accumulated but truncated
-        final_verdict = None  # For episode recording
+        visual_images: list[dict] = []
 
-        for round_num in range(1, MAX_COMPLEX_ROUNDS + 1):
-            logger.info("[QA] complex round %d/%d", round_num, MAX_COMPLEX_ROUNDS)
-
-            # ── PLAN (GSSC preferred, legacy fallback) ─────
-            planner_structured = await self._build_structured(
-                question, memory_context, session_id,
-                difficulty="complex", current_round=round_num,
-                feedback=feedback,
-            )
-            plan_kwargs = dict(
-                question=question, feedback=feedback,
+        async def _reasoning_fallback() -> dict:
+            fallback = await self._handle_reasoning(
+                question, doc_filter, chat_history,
+                decomposition=seed_decomposition or [],
                 history_ctx=history_ctx,
+                memory_context=memory_context,
+                session_id=session_id,
+                structured_prompt=structured_prompt,
+                has_attachments=getattr(self, "_has_attachments", False),
+                attachment_context=attachment_context,
+                doc_catalog=doc_catalog,
+            )
+            fallback["route"] = "calculating_fallback"
+            return fallback
+
+        if budget_exhausted():
+            logger.warning("[QA] calculating: budget exhausted before planning")
+            return await _reasoning_fallback()
+
+        # ── PLAN ──────────────────────────────────────────────
+        plan_kwargs = dict(
+            question=question, feedback="",
+            history_ctx=history_ctx,
+            seed_decomposition=seed_decomposition,
+            owner_id=getattr(self, "_user_id", ""),
+            attachment_context=attachment_context,
+        )
+        if structured_prompt is not None:
+            plan_kwargs["structured_prompt"] = structured_prompt
+        else:
+            plan_kwargs["planner_ctx"] = self._ctx_router.build_planner(
+                question, memory_context,
                 seed_decomposition=seed_decomposition,
+                feedback="", current_round=1,
             )
-            if planner_structured is not None:
-                plan_kwargs["structured_prompt"] = planner_structured
-            else:
-                plan_kwargs["planner_ctx"] = self._ctx_router.build_planner(
-                    question, memory_context,
-                    seed_decomposition=seed_decomposition,
-                    feedback=feedback, current_round=round_num,
+        plan = await self._planner.plan(**plan_kwargs)
+        if not plan:
+            logger.warning("[QA] planner returned empty plan")
+            return await _reasoning_fallback()
+
+        logger.info("[QA] planner: %d sub-questions", len(plan))
+
+        # ── SOLVE (每个子问题 Think→(Search?)→Synthesize) ────
+        solver_records = await self._executor.execute(
+            plan, doc_filter, original_question=question,
+            structured_prompt=structured_prompt,
+            doc_catalog=doc_catalog,
+            owner_id=getattr(self, "_user_id", ""),
+        )
+
+        for rec in solver_records:
+            for r in rec.get("search_results", []):
+                if hasattr(r, "tool_name"):
+                    tool_call_log.append({
+                        "sub_id": rec.get("id"),
+                        "tool": r.tool_name, "query": r.query,
+                    })
+            for image in rec.get("images") or []:
+                if image not in visual_images:
+                    visual_images.append(image)
+        visual_images = visual_images[:3]
+
+        # ── ANSWER ────────────────────────────────────────────
+        # A single Solver conclusion can serve as the answer. Merge multiple
+        # conclusions or give the final model the full attachment evidence.
+        if not solver_records:
+            logger.warning("[QA] calculating produced no solver records")
+            return await _reasoning_fallback()
+
+        if len(solver_records) == 1 and not attachment_context:
+            reply = str(solver_records[0].get("conclusion") or "")
+        else:
+            observations = self._format_solver_records(solver_records)
+            if attachment_context:
+                observations += "\n\n## 本次会话附件资料\n" + attachment_context
+            # Solver records are already paid for; failing the final merge
+            # would waste them and return an error.
+            with budget_exempt():
+                reply = await self._planner.solve(
+                    question, observations, history_ctx=history_ctx,
+                    structured_prompt=structured_prompt,
                 )
-            plan = await self._planner.plan(**plan_kwargs)
-            if not plan:
-                logger.warning("[QA] planner returned empty plan at round %d", round_num)
-                if last_answer:
-                    return {"reply": last_answer, "rounds": round_num, "tool_calls": tool_call_log, "route": "complex"}
-                fallback = await self._handle_moderate(question, doc_filter, chat_history,
-                                                         seed_decomposition=seed_decomposition,
-                                                         history_ctx=history_ctx,
-                                                         memory_context=memory_context,
-                                                         session_id=session_id)
-                fallback["route"] = "complex_fallback"
-                return fallback
 
-            logger.info("[QA] planner: %d sub-questions", len(plan))
+        if not reply:
+            logger.warning("[QA] calculating produced an empty answer")
+            return await _reasoning_fallback()
 
-            # ── EXECUTE ──────────────────────────────────────────
-            exec_results = await self._executor.execute(plan, doc_filter, history_ctx=history_ctx)
-            for sub_result in exec_results:
-                for r in sub_result.get("results", []):
-                    if hasattr(r, "tool_name"):
-                        tool_call_log.append({
-                            "sub_id": sub_result.get("id"),
-                            "tool": r.tool_name, "query": r.query,
-                        })
-
-            # Build observation text
-            obs_parts = []
-            for sub in exec_results:
-                obs_parts.append(f"\n### 子问题 {sub.get('id')}: {sub.get('question')}")
-                for r in sub.get("results", []):
-                    obs_parts.append(f"[{r.tool_name}] {r.content[:800]}")
-            obs_text = "\n".join(obs_parts)
-
-            # Accumulate with truncation
-            if all_obs_text:
-                all_obs_text = all_obs_text[-MAX_OBS_CHARS // 2:] + "\n---\n" + obs_text
-            else:
-                all_obs_text = obs_text
-            if len(all_obs_text) > MAX_OBS_CHARS:
-                all_obs_text = "...（早期搜索结果已截断）\n" + all_obs_text[-MAX_OBS_CHARS:]
-
-            # ── Build solver context via GSSC (with search results) ──
-            solver_structured = await self._build_structured(
-                question, memory_context, session_id,
-                difficulty="complex", current_round=round_num,
-                planner_output=plan, search_results=exec_results,
-            )
-
-            # ── SOLVE ────────────────────────────────────────────
-            solve_kwargs = dict(
-                question=question, observations=obs_text, history_ctx=history_ctx,
-            )
-            if solver_structured is not None:
-                solve_kwargs["structured_prompt"] = solver_structured
-            else:
-                solve_kwargs["solver_ctx"] = self._ctx_router.build_solver(
-                    question, plan=plan, search_results=exec_results, history_ctx=history_ctx,
-                )
-            answer = await self._planner.solve(**solve_kwargs)
-            last_answer = answer
-
-            # ── REFLECT (with inline fix loop) ───────────────────
-            if round_num < MAX_COMPLEX_ROUNDS:
-                for fix_round in range(MAX_INLINE_FIXES + 1):
-                    # Build reflector context via GSSC (with current answer)
-                    reflector_structured = await self._build_structured(
-                        question, memory_context, session_id,
-                        difficulty="complex", current_round=round_num,
-                        search_results=exec_results, current_answer=answer,
-                    )
-                    review_kwargs = dict(
-                        question=question, answer=answer, observations=obs_text,
-                        history_ctx=history_ctx,
-                    )
-                    if reflector_structured is not None:
-                        review_kwargs["structured_prompt"] = reflector_structured
-                    else:
-                        review_kwargs["reflector_ctx"] = self._ctx_router.build_reflector(
-                            question, answer=answer, observations=obs_text,
-                        )
-                    verdict = await self._reflector.review(**review_kwargs)
-                    if verdict.get("verdict") == "SUFFICIENT":
-                        logger.info("[QA] reflector: SUFFICIENT at round %d (fix=%d)",
-                                     round_num, fix_round)
-                        self._record_episode(
-                            question, "complex", tool_call_log, round_num, True,
-                            session_id=session_id, verdict=verdict,
-                        )
-                        return {"reply": answer, "rounds": round_num,
-                                "tool_calls": tool_call_log, "route": "complex"}
-
-                    final_verdict = verdict  # save for episode recording on failure
-                    ins_type = verdict.get("insufficiency_type", "plan")
-                    logger.info("[QA] reflector INSUFFICIENT: type=%s round=%d fix=%d/%d",
-                                 ins_type, round_num, fix_round, MAX_INLINE_FIXES)
-
-                    # ── Plan type or fix exhausted → full re-plan next round ──
-                    if ins_type == "plan" or fix_round >= MAX_INLINE_FIXES:
-                        if self._rag_skill is not None:
-                            self._rag_skill.mark_unsatisfied(question)
-                        feedback = self._build_feedback(verdict)
-                        logger.info("[QA] feedback → next planner round: %s", feedback[:200])
-                        break  # exit inner loop → next main round
-
-                    # ── Knowledge type → re-execute with better queries ──
-                    if ins_type == "knowledge":
-                        queries = verdict.get("suggested_queries", [])
-                        if not queries:
-                            # No queries to search → fallback to plan
-                            logger.info("[QA] knowledge type but no queries → fallback to plan")
-                            if self._rag_skill is not None:
-                                self._rag_skill.mark_unsatisfied(question)
-                            feedback = self._build_feedback(verdict)
-                            break
-
-                        # Escalate search tier for these queries
-                        if self._rag_skill is not None:
-                            for q in queries:
-                                self._rag_skill.mark_unsatisfied(q)
-
-                        # Build mini-plan from suggested queries and execute
-                        mini_plan = self._queries_to_plan(queries)
-                        new_results = await self._executor.execute(mini_plan, doc_filter)
-                        for sub_result in new_results:
-                            for r in sub_result.get("results", []):
-                                if hasattr(r, "tool_name"):
-                                    tool_call_log.append({
-                                        "sub_id": sub_result.get("id"),
-                                        "tool": r.tool_name, "query": r.query,
-                                    })
-
-                        # Accumulate new observations
-                        new_parts = []
-                        for sub in new_results:
-                            new_parts.append(
-                                f"\n### 补搜 {sub.get('id')}: {sub.get('question')}"
-                            )
-                            for r in sub.get("results", []):
-                                new_parts.append(f"[{r.tool_name}] {r.content[:800]}")
-                        new_obs = "\n".join(new_parts)
-                        all_obs_text = (
-                            all_obs_text[-MAX_OBS_CHARS // 2:]
-                            + "\n---\n" + new_obs
-                        )
-                        if len(all_obs_text) > MAX_OBS_CHARS:
-                            all_obs_text = (
-                                "...（早期搜索结果已截断）\n"
-                                + all_obs_text[-MAX_OBS_CHARS:]
-                            )
-
-                        # Re-solve with accumulated observations (GSSC)
-                        solver_structured = await self._build_structured(
-                            question, memory_context, session_id,
-                            difficulty="complex", current_round=round_num,
-                            planner_output=plan, search_results=exec_results,
-                        )
-                        solve_kwargs = dict(
-                            question=question, observations=all_obs_text,
-                            history_ctx=history_ctx,
-                        )
-                        if solver_structured is not None:
-                            solve_kwargs["structured_prompt"] = solver_structured
-                        else:
-                            solve_kwargs["solver_ctx"] = self._ctx_router.build_solver(
-                                question, plan=plan, search_results=exec_results,
-                            )
-                        answer = await self._planner.solve(**solve_kwargs)
-                        last_answer = answer
-                        continue  # re-reflect in inner loop
-
-                    # ── Reasoning type → re-solve only ────────────
-                    if ins_type == "reasoning":
-                        issues = verdict.get("issues", [])
-                        fb = (
-                            "；".join(issues)
-                            if issues
-                            else "请修正综合推理逻辑，更充分地利用搜索资料中的信息。"
-                        )
-                        solver_structured = await self._build_structured(
-                            question, memory_context, session_id,
-                            difficulty="complex", current_round=round_num,
-                            planner_output=plan, search_results=exec_results,
-                        )
-                        solve_kwargs = dict(
-                            question=question, observations=all_obs_text,
-                            history_ctx=history_ctx, reasoning_feedback=fb,
-                        )
-                        if solver_structured is not None:
-                            solve_kwargs["structured_prompt"] = solver_structured
-                        else:
-                            solve_kwargs["solver_ctx"] = self._ctx_router.build_solver(
-                                question, plan=plan, search_results=exec_results,
-                            )
-                        answer = await self._planner.solve(**solve_kwargs)
-                        last_answer = answer
-                        continue  # re-reflect in inner loop
-
-        self._record_episode(question, "complex", tool_call_log, MAX_COMPLEX_ROUNDS,
-                             False, session_id=session_id, verdict=final_verdict)
-        return {"reply": last_answer, "rounds": MAX_COMPLEX_ROUNDS,
-                "tool_calls": tool_call_log, "route": "complex"}
+        self._record_episode(
+            question, "calculating", tool_call_log, 1, True,
+            session_id=session_id, verdict=None,
+            plan=plan,
+            keywords_used=self._extract_keywords(solver_records),
+        )
+        return {"reply": reply, "rounds": 1,
+                "tool_calls": tool_call_log, "route": "calculating",
+                "images": visual_images}
 
     # ── Episode recording ────────────────────────────────────────
 
+    @staticmethod
+    def _format_solver_records(solver_records: list[dict]) -> str:
+        """Format solver records for the one-shot merge call."""
+        if not solver_records:
+            return "（无子问题求解记录）"
+
+        parts = []
+        for rec in solver_records:
+            sid = rec.get("id", "?")
+            question = rec.get("question", "")
+            deps = rec.get("dependencies", [])
+            needed = rec.get("needed_search", True)
+            tool = rec.get("tool_used", "")
+            keywords = rec.get("keywords_used", [])
+            conclusion = rec.get("conclusion", "")
+
+            meta = []
+            if deps:
+                meta.append(f"依赖: {deps}")
+            if needed:
+                meta.append(f"工具: {tool}, 搜索词: {keywords}")
+            else:
+                meta.append("无需搜索，直接从依赖结论得出")
+            meta.append(f"结论: {conclusion if conclusion else '（无结论）'}")
+            parts.append(f"### 子问题 {sid}: {question}\n" + "\n".join(meta))
+
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _extract_keywords(solver_records: list[dict]) -> list[str]:
+        """Extract search keywords from solver records for episode recording."""
+        kws = []
+        for rec in (solver_records or []):
+            for r in rec.get("search_results", []):
+                q = getattr(r, "query", "") or ""
+                if q and q not in kws:
+                    kws.append(q)
+        return kws
+
     def _record_episode(self, question: str, route: str, tool_calls: list[dict],
                         rounds: int, success: bool, session_id: str = "",
-                        verdict: dict | None = None):
+                        verdict: dict | None = None, plan: list[dict] | None = None,
+                        keywords_used: list[str] | None = None):
         """Record a structured episode from QA outcome.
 
-        Populates diagnosis + lesson fields from Reflector verdict when available.
+        Success episodes capture what worked (sub_questions, keywords, route).
+        Failure episodes capture what was missing + how to fix (insight, fix).
         """
+        if getattr(self, "_suppress_episodes", False):
+            logger.info("[QA] episode recording skipped (session attachments)")
+            return
         if self._memory is None or self._memory.episodic is None:
             return
         try:
+            # Extract sub-questions and keywords from plan/executor results
+            sub_qs = []
+            if plan:
+                sub_qs = [s.get("question", "") for s in plan if s.get("question")]
+            kws = list(keywords_used or [])
+
             ep_data: dict = {
-                "task": {"goal": question, "type": route},
-                "context": {},
-                "actions": [{"type": "qa", "tool_calls": tool_calls[:10]}],
-                "observations": [
-                    f"路由: {route}",
-                    f"轮数: {rounds}",
-                    f"工具调用: {len(tool_calls)} 次",
-                ],
-                "outcome": {"success": success},
-                "reflection": {},
+                "question": question,
+                "route": route,
+                "sub_questions": sub_qs,
+                "keywords": kws,
+                "rounds": rounds,
             }
+
             if verdict is not None:
+                # Failure — Reflector tells us what went wrong
                 ins_type = verdict.get("insufficiency_type", "")
+                missing = verdict.get("missing", [])
+                queries = verdict.get("suggested_queries", [])
+                issues = verdict.get("issues", [])
+
                 ep_data["insufficiency_type"] = ins_type
-                ep_data["failure_stage"] = self._ins_type_to_stage(ins_type)
-                ep_data["missing_aspects"] = verdict.get("missing", [])
-                ep_data["suggested_queries"] = verdict.get("suggested_queries", [])
-                if ins_type == "plan":
-                    ep_data["lesson"] = "任务分解不完整，需要检查子问题覆盖维度"
-                    ep_data["corrected_behavior"] = "分解后显式检查：定义/公式/对比/应用四个维度"
-                elif ins_type == "knowledge":
-                    ep_data["lesson"] = "搜索词未命中，需要换同义词或更精确的术语"
-                    ep_data["corrected_behavior"] = f"尝试搜索: {'; '.join(verdict.get('suggested_queries', [])[:3])}"
-                elif ins_type == "reasoning":
-                    ep_data["lesson"] = "资料已充足但综合推理有缺陷"
-                    issues = verdict.get("issues", [])
-                    ep_data["corrected_behavior"] = f"修正: {'; '.join(issues[:3])}" if issues else "更充分地利用搜索资料"
-            elif success:
-                ep_data["failure_stage"] = "none"
-                ep_data["good_pattern"] = f"{route} 路径一次成功"
-                ep_data["lesson"] = f"{route} 路径处理此问题有效"
+                ep_data["insight"] = (
+                    f"缺失: {'; '.join(missing)}" if missing else
+                    f"问题: {'; '.join(issues)}" if issues else ""
+                )
+                ep_data["fix"] = " ".join(queries[:3]) if queries else ""
+            else:
+                # Success — capture what worked for future reference
+                ep_data["insight"] = f"{route} 路径一次成功"
+                ep_data["fix"] = ""  # no fix needed
 
             self._memory.episodic.record(ep_data, session_id=session_id,
                                          user_id=getattr(self, '_user_id', ''))
@@ -579,53 +754,9 @@ class QASystem:
             logger.warning("Failed to record episode: %s", e)
 
     @staticmethod
-    def _ins_type_to_stage(ins_type: str) -> str:
-        """Map Reflector insufficiency_type to failure_stage."""
-        return {"plan": "planner.plan", "knowledge": "rewriter",
-                "reasoning": "planner.solve"}.get(ins_type, "")
-
-    @staticmethod
     def _mk_input(**metadata) -> object:
         from ..base import AgentInput
         return AgentInput(metadata=metadata)
-
-    # ── Inline fix helpers ────────────────────────────────────────
-
-    @staticmethod
-    def _queries_to_plan(queries: list[str]) -> list[dict]:
-        """Convert suggested search queries into a mini-plan for Executor.
-
-        Each query becomes a standalone sub-question with no dependencies,
-        using rag_search as the tool.
-        """
-        if not queries:
-            return []
-        return [
-            {
-                "id": 900 + i,
-                "question": q,
-                "keywords": [q],
-                "tool": "rag_search",
-                "depends_on": [],
-            }
-            for i, q in enumerate(queries[:5])  # cap at 5 queries
-        ]
-
-    @staticmethod
-    def _build_feedback(verdict: dict) -> str:
-        """Build structured feedback string from Reflector verdict."""
-        missing = verdict.get("missing", [])
-        queries = verdict.get("suggested_queries", [])
-        issues = verdict.get("issues", [])
-        fb_parts = []
-        if missing:
-            fb_parts.append(f"缺失知识点：{'；'.join(missing)}")
-        if queries:
-            fb_parts.append(f"建议搜索查询：{'；'.join(queries)}")
-        if issues:
-            fb_parts.append(f"回答问题：{'；'.join(issues)}")
-        return "。".join(fb_parts)
-
 
 # ===========================================================================
 # Singleton & backward-compat

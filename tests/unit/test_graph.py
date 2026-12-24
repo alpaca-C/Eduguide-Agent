@@ -146,3 +146,48 @@ class TestKnowledgeGraph:
         results = kg.search_concepts_by_docs("Gradient", {"ml.pdf"})
         assert len(results) == 1
         assert results[0].doc_filename == "ml.pdf"
+
+
+class TestRemoveByChapter:
+    """Chapter deletion must use the same slug as chunk-id generation."""
+
+    @pytest.fixture
+    def kg(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
+            yield KnowledgeGraph(db_path=str(Path(tmpdir) / "test_kb.db"))
+
+    @staticmethod
+    def _concept(cid: str, name: str, chunk_id: str, doc: str = "book.docx") -> ConceptNode:
+        return ConceptNode(
+            id=cid, name=name, description="d",
+            doc_filename=doc, source_chunk_id=chunk_id,
+        )
+
+    def test_chinese_chapter_title(self, kg):
+        kg.add_concept(self._concept("c1", "关系模型", "book.docx_Ch6_0"))
+        kg.add_concept(self._concept("c2", "范式", "book.docx_Ch7_0"))
+
+        assert kg.remove_by_chapter("book.docx", "第6章 关系数据理论") == 1
+        assert kg.get_concept("c1") is None
+        assert kg.get_concept("c2") is not None
+
+    def test_section_numbered_title(self, kg):
+        """'8.1 …' chunks are stored as _Ch8001, not _Ch8."""
+        kg.add_concept(self._concept("c1", "词法分析", "book.docx_Ch8001_0"))
+        kg.add_concept(self._concept("c2", "句法分析", "book.docx_Ch8004_0"))
+
+        assert kg.remove_by_chapter("book.docx", "8.1 LA 词法分析(Lexical Analysis)") == 1
+        assert kg.get_concept("c1") is None
+        assert kg.get_concept("c2") is not None
+
+    def test_unknown_title_removes_nothing(self, kg):
+        kg.add_concept(self._concept("c1", "前言", "book.docx_Ch1_0"))
+        assert kg.remove_by_chapter("book.docx", "附录A 参考资料") == 0
+        assert kg.get_concept("c1") is not None
+
+    def test_other_documents_untouched(self, kg):
+        kg.add_concept(self._concept("c1", "关系模型", "book.docx_Ch6_0"))
+        kg.add_concept(self._concept("c2", "关系模型", "other.docx_Ch6_0", doc="other.docx"))
+
+        assert kg.remove_by_chapter("book.docx", "第6章 关系数据理论") == 1
+        assert kg.get_concept("c2") is not None

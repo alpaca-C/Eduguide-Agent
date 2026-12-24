@@ -1,0 +1,13 @@
+# exercise_tutor skill configuration
+#
+# This skill needs slightly higher temperature (0.3 vs default 0.0)
+# because Socratic tutoring requires adaptive, non-deterministic responses.
+
+llm:
+  temperature: 0.3    # warmer than default — Socratic guidance needs variety
+
+# Future skill-specific tuning:
+#   scenarios:
+#     max_rounds_per_scenario: 10
+#   retrieval:
+#     top_k: 5

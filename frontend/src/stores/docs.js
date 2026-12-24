@@ -4,6 +4,9 @@ import { get, del } from '@/composables/useAPI'
 
 export const useDocsStore = defineStore('docs', () => {
   const files = ref([])
+  // Indexed sources the QA retriever can search (vector store ∪ KG).
+  // Distinct from ``files``: an uploaded but unprocessed file is not here.
+  const catalog = ref([])
   const activeDoc = ref(null)
   const chapters = ref([])
   const docChaptersCache = ref({})
@@ -81,6 +84,16 @@ export const useDocsStore = defineStore('docs', () => {
     } catch (e) { console.error('Failed to load files', e) }
   }
 
+  async function loadCatalog() {
+    try {
+      const data = await get('/knowledge/catalog')
+      catalog.value = data.documents || []
+    } catch (e) {
+      console.error('Failed to load doc catalog', e)
+      catalog.value = []
+    }
+  }
+
   async function deleteFile(filename) {
     await del(`/files/${encodeURIComponent(filename)}`)
     files.value = files.value.filter(f => f !== filename)
@@ -93,7 +106,10 @@ export const useDocsStore = defineStore('docs', () => {
 
   async function clearDocumentKnowledge(filename) {
     try {
-      await fetch(`/api/knowledge/documents/${encodeURIComponent(filename)}`, { method: 'DELETE' })
+      await fetch(
+        `/api/knowledge/documents/${encodeURIComponent(filename)}`,
+        { method: 'DELETE', credentials: 'include' },
+      )
     } catch (e) { console.error('Failed to clear document knowledge', filename, e) }
   }
 
@@ -137,7 +153,10 @@ export const useDocsStore = defineStore('docs', () => {
 
   async function unimportChapter(label) {
     try {
-      await fetch(`/api/knowledge/chapters/${encodeURIComponent(label)}`, { method: 'DELETE' })
+      await fetch(
+        `/api/knowledge/chapters/${encodeURIComponent(label)}`,
+        { method: 'DELETE', credentials: 'include' },
+      )
       // Remove from processed labels
       for (const [fn, labels] of Object.entries(processedLabels.value)) {
         processedLabels.value[fn] = labels.filter(l => l !== label)
@@ -167,11 +186,11 @@ export const useDocsStore = defineStore('docs', () => {
   }
 
   return {
-    files, activeDoc, chapters, docChaptersCache, processedLabels,
+    files, catalog, activeDoc, chapters, docChaptersCache, processedLabels,
     detectingState,
     isDetecting, currentProgress, hasChapterCache,
     selectedChapters, selectedCount,
     startDetection, updateDetection, finishDetection,
-    loadFiles, deleteFile, clearDocumentKnowledge, loadChapters, unimportChapter, selectAll, deselectAll, loadProcessedLabels,
+    loadFiles, loadCatalog, deleteFile, clearDocumentKnowledge, loadChapters, unimportChapter, selectAll, deselectAll, loadProcessedLabels,
   }
 })

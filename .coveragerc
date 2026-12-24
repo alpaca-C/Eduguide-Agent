@@ -10,8 +10,6 @@ omit =
     src/monitoring/__init__.py
     src/prompts/__init__.py
     src/tools/__init__.py
-    */evaluation/*
-    src/evaluation/*.py
     src/main.py
     src/documents/parser.py
     src/tools/ocr.py

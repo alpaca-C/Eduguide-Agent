@@ -29,6 +29,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Research Agent with Token Monitoring")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7860)
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--chroma-port", type=int, default=8001)
     parser.add_argument("--reload", action="store_true")
     parser.add_argument("--uvicorn", action="store_true",
                         help="Use uvicorn directly instead of src.main")
@@ -40,6 +42,7 @@ if __name__ == "__main__":
             "src.api:app",
             host=args.host,
             port=args.port,
+            workers=args.workers,
             reload=args.reload,
             log_level="info",
         )
@@ -51,6 +54,10 @@ if __name__ == "__main__":
             sys.argv.extend(["--host", args.host])
         if args.port != 7860:
             sys.argv.extend(["--port", str(args.port)])
+        if args.workers != 1:
+            sys.argv.extend(["--workers", str(args.workers)])
+        if args.chroma_port != 8001:
+            sys.argv.extend(["--chroma-port", str(args.chroma_port)])
         if args.reload:
             sys.argv.append("--reload")
         main()

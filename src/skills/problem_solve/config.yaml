@@ -1,0 +1,13 @@
+# problem_solve skill configuration
+#
+# Currently all parameters are inherited from the global Configuration
+# (src/config.py). This file is a placeholder for future skill-specific
+# tuning that should not require code changes.
+#
+# Examples of what could go here:
+#   refine:
+#     max_rounds: 3
+#   search:
+#     top_k: 10
+
+# No overrides yet — everything from global config.
