@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from src.documents.chunker import chunk_document
 from src.documents.parser import (
@@ -127,7 +129,6 @@ def test_scanned_parser_saves_page_images_and_spans(tmp_path, monkeypatch):
         def needs_vlm(self, text, confidence):
             return False
 
-    import cv2
     import fitz
     import src.documents.ocr as ocr_module
     import src.documents.parser as parser_module
@@ -135,7 +136,10 @@ def test_scanned_parser_saves_page_images_and_spans(tmp_path, monkeypatch):
     monkeypatch.setattr(fitz, "open", lambda path: FakeDoc())
     monkeypatch.setattr(parser_module, "_ensure_image_dir", lambda path: tmp_path)
     monkeypatch.setattr(ocr_module, "get_ocr_engine", lambda: FakeOCR())
-    monkeypatch.setattr(cv2, "imdecode", lambda buf, flags: bytes(buf))
+    # Both the raster input and OCR results are synthetic. Keep the optional
+    # OpenCV dependency out of this test of page mapping and file retention.
+    decoder = SimpleNamespace(IMREAD_COLOR=1, imdecode=lambda buf, flags: bytes(buf))
+    monkeypatch.setitem(sys.modules, "cv2", decoder)
 
     parsed = _parse_pdf_unstructured(tmp_path / "book.pdf", 1, 2)
 
