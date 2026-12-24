@@ -39,7 +39,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # ── App factory ────────────────────────────────────────────────────────
-app = FastAPI(title="Document QA System", version="2.0")
+# Vue uses /docs for the document library, including on browser refresh.
+app = FastAPI(title="EduGuide", version="2.0", docs_url="/api-docs")
 
 # Auth is the inner middleware; CORS must wrap it so 401 responses still get
 # CORS headers (otherwise the browser reports a CORS error instead of 401).
@@ -158,8 +159,16 @@ if _storage_images.exists():
     )
 
 if _static_dir.exists():
-    # Mount with html=True for SPA fallback. Cache for 1 hour on assets
-    # (they have content hashes) but not on index.html.
+    # History-mode navigation needs the app shell on direct visits. Keep the
+    # list explicit so missing assets and unknown API paths still return 404.
+    @app.get("/qa", include_in_schema=False)
+    @app.get("/docs", include_in_schema=False)
+    @app.get("/videos", include_in_schema=False)
+    @app.get("/quiz", include_in_schema=False)
+    @app.get("/practice", include_in_schema=False)
+    async def frontend_page():
+        return FileResponse(_static_dir / "index.html", headers={"Cache-Control": "no-cache"})
+
     app.mount(
         "/",
         _StaticFiles(directory=str(_static_dir), html=True),

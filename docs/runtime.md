@@ -2,6 +2,8 @@
 
 开发环境可用两个终端分别运行后端与 `npm --prefix frontend run dev`。Vite 默认在 5173 端口提供页面，将 API 和资料图片请求转发到本机 7860 端口。发布时先执行 `npm --prefix frontend run build`，由 FastAPI 提供构建后的静态文件。
 
+前端资料管理页使用 `/docs`。FastAPI 的 Swagger UI 在 `/api-docs`，OpenAPI 描述文件在 `/openapi.json`。
+
 ## 用户与资料
 
 首次注册创建管理员。默认关闭后续注册，具体选项见 [环境变量模板](../.env.example)。对话和附件归属于登录用户。演示时建议使用独立账户和示例文档。部署前应按环境配置 HTTPS、Cookie 和访问范围。
