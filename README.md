@@ -1,5 +1,8 @@
 # EduGuide · 教材学习 Agent
 
+[![GitHub Actions CI](https://github.com/alpaca-C/Eduguide-Agent/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alpaca-C/Eduguide-Agent/actions/workflows/ci.yml)
+[![Codecov 代码覆盖率](https://codecov.io/gh/alpaca-C/Eduguide-Agent/branch/main/graph/badge.svg)](https://codecov.io/gh/alpaca-C/Eduguide-Agent)
+
 选中教材和实验讲义，问一句「转账时突然断电，提交前后分别该怎么恢复？」EduGuide 可以从指定资料中找出依据，解释两个场景的区别，再按章节生成练习，帮你检查是否真正理解了原子性与持久性。
 
 **[观看 53 秒演示](docs/media/eduguide.mp4)**　·　[问答流程](#问答流程)　·　[离线评测](#离线评测)　·　[本地运行](#本地运行)
