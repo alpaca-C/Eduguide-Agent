@@ -269,6 +269,9 @@ class Executor(BaseAgent):
             tool_name = decision["tool"] or ""
 
         effective_tool = tool_name if search_results else ""
+        limited = next((r for r in search_results if r.metadata.get("retrieval_limit")), None)
+        if limited:
+            search_results = [r for r in search_results if not r.is_error and r.content.strip()]
         # Enrich search results with context from dependency conclusions
         _enriched = [
             r for r in search_results
@@ -296,6 +299,8 @@ class Executor(BaseAgent):
                 original_question, gssc_block,
                 visual_text=visual_text,
             )
+        elif limited:
+            conclusion = limited.content
         elif decision["conclusion"]:
             conclusion = decision["conclusion"]
         else:
@@ -309,6 +314,7 @@ class Executor(BaseAgent):
             "tool_used": effective_tool,
             "keywords_used": decision["keywords"],
             "search_results": search_results,
+            **({"retrieval_limit": limited.error_detail} if limited and not search_results else {}),
             "images": visual_images,
             "conclusion": conclusion,
         }

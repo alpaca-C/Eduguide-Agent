@@ -22,6 +22,7 @@ from src.sqlite_utils import connect as sqlite_connect
 
 from . import ToolResult, register_tool
 from .doc_scope import build_doc_catalog, resolve_book_filter
+from .rag_capacity import limited
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,7 @@ class RAGRetrievalStrategy:
 
     # ── Public API ──────────────────────────────────────────────────────
 
+    @limited("rag_skill", method=True)
     async def search(
         self, query: str, top_k: int = 5,
         filter_docs: set[str] | None = None,
@@ -105,7 +107,9 @@ class RAGRetrievalStrategy:
         Auto-escalate: rag_fullsearch when query was previously unsatisfied
         or the caller explicitly needs the thorough path.
         """
-        should_full = force_full or self._should_escalate(query, owner_id)
+        from .rag_search import run_rag_sync
+
+        should_full = force_full or await run_rag_sync(self._should_escalate, query, owner_id)
 
         if should_full:
             logger.info("RAGRetrievalStrategy: FULLSEARCH for '%s' (force=%s)",
@@ -213,7 +217,7 @@ class RAGRetrievalStrategy:
         if owner_id:
             bucket = self._bucket(owner_id) | _load_owner_unsatisfied(owner_id)
         else:
-            bucket = self._bucket(owner_id)
+            bucket = self._bucket(owner_id).copy()
         if q in bucket:
             return True
         # Fuzzy match: if any unsatisfied query is a substring or vice versa
@@ -264,6 +268,7 @@ def _attach_scope_metadata(result: ToolResult, scope) -> ToolResult:
     return result
 
 
+@limited("rag_skill")
 async def _rag_skill_search(query: str, top_k: int = 5,
                             filter_docs: set[str] | None = None,
                             force_full: bool = False,
@@ -275,7 +280,11 @@ async def _rag_skill_search(query: str, top_k: int = 5,
     hard filter.  Both can be present — the result is their intersection, and
     an explicit ``filter_docs`` is never widened by a hallucinated book name.
     """
-    scope = _resolve_tool_scope(books, filter_docs, owner_id=owner_id)
+    from .rag_search import run_rag_sync
+
+    scope = filter_docs
+    if books:
+        scope = await run_rag_sync(_resolve_tool_scope, books, filter_docs, owner_id=owner_id)
     strategy = get_rag_strategy()
     result = await strategy.search(query, top_k=top_k, filter_docs=scope,
                                    force_full=force_full, owner_id=owner_id)

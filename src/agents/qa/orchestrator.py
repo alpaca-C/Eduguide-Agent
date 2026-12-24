@@ -517,6 +517,10 @@ class QASystem:
         meta = result.metadata
         tool_call_log.extend(meta.get("tool_calls", []))
 
+        if meta.get("route") == "retrieval_busy":
+            return {"reply": meta["reply"], "rounds": 1,
+                    "tool_calls": tool_call_log, "route": "retrieval_busy"}
+
         if meta.get("route") == "done":
             self._record_episode(question, "reasoning", tool_call_log, 1,
                                  True, session_id=session_id,
@@ -631,6 +635,10 @@ class QASystem:
         if not solver_records:
             logger.warning("[QA] calculating produced no solver records")
             return await _reasoning_fallback()
+
+        if not attachment_context and all(rec.get("retrieval_limit") for rec in solver_records):
+            return {"reply": solver_records[0]["conclusion"], "rounds": 1,
+                    "tool_calls": tool_call_log, "route": "retrieval_busy"}
 
         if len(solver_records) == 1 and not attachment_context:
             reply = str(solver_records[0].get("conclusion") or "")

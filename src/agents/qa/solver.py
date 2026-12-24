@@ -193,6 +193,16 @@ class DirectSolver(BaseAgent):
             and "未找到相关内容" not in o.content
             and "未初始化" not in o.content
         ]
+        # Backpressure is not evidence that a book lacks the requested topic.
+        if not valid_obs and not has_attachments:
+            limited = next((o for o in observations if o and o.metadata.get("retrieval_limit")), None)
+            if limited:
+                return {
+                    "reply": limited.content,
+                    "tool_calls": tool_call_log,
+                    "observations": observations,
+                    "route": "retrieval_busy",
+                }
         # ── Local materials missed → offer the internet ────────────
         # With permission "ask" this raises WebSearchPermissionRequired and
         # the user sees a confirmation. "deny" keeps everything local.

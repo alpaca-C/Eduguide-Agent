@@ -7,14 +7,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
 import sqlite3
 import time
+from collections import OrderedDict
 from pathlib import Path
-
-import hashlib
+from threading import Lock
 
 from chromadb.api.types import EmbeddingFunction, Documents, Embeddings
 
@@ -74,6 +75,38 @@ class CrossLingualEmbeddingFunction(EmbeddingFunction):
         return embeddings.tolist()
 
 
+class QueryEmbeddingCache:
+    """Bounded per-store LRU. Keep neither question text nor search results."""
+
+    def __init__(self, capacity: int):
+        self.capacity = max(0, capacity)
+        self._entries = OrderedDict()
+        self._lock = Lock()
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+
+    def get_or_encode(self, owner_id: str, query: str, embed):
+        if not self.capacity:
+            return embed([query])[0]
+        key = (owner_id, hashlib.sha256(query.encode("utf-8")).digest())
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return self._entries[key].copy()
+
+        # Avoid holding the cache lock during model inference. Concurrent
+        # misses may each compute a vector, but never cache an exception.
+        vector = embed([query])[0]
+        with self._lock:
+            self._entries[key] = vector.copy()
+            self._entries.move_to_end(key)
+            if len(self._entries) > self.capacity:
+                self._entries.popitem(last=False)
+        return vector
+
+
 class DocumentVectorStore:
     """Hybrid vector store: ChromaDB (dense) + jieba BM25 (sparse).
 
@@ -82,6 +115,7 @@ class DocumentVectorStore:
     """
 
     COLLECTION_NAME = "document_chunks"
+    _query_cache: QueryEmbeddingCache | None = None
 
     def __init__(self, storage_dir: str = ""):
         if storage_dir:
@@ -100,6 +134,12 @@ class DocumentVectorStore:
 
         # --- Dense: ChromaDB ---
         self._ef = CrossLingualEmbeddingFunction()
+        try:
+            capacity = int(os.environ.get("QUERY_EMBEDDING_CACHE_SIZE", "1024"))
+        except ValueError:
+            logger.warning("Invalid QUERY_EMBEDDING_CACHE_SIZE, disabling query cache")
+            capacity = 0
+        self._query_cache = QueryEmbeddingCache(capacity)
         self._all_texts: list[str] = []
         self._all_metas: list[dict] = []
         self._content_hashes: set[str] = set()
@@ -653,7 +693,10 @@ class DocumentVectorStore:
     ) -> list[dict]:
         try:
             where_filter = self._where(owner_id, filter_docs)
-            query_embedding = self._ef([query])[0]
+            query_embedding = (
+                self._query_cache.get_or_encode(owner_id, query, self._ef)
+                if self._query_cache is not None else self._ef([query])[0]
+            )
             kwargs = dict(n_results=top_k)
             if where_filter:
                 kwargs["where"] = where_filter

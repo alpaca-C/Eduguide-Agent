@@ -16,9 +16,11 @@ import hashlib
 import logging
 import os
 import re
+from threading import Lock
 from typing import Optional
 
 from . import ToolResult, ToolErrorType, register_tool
+from .rag_capacity import RagPool, RetrievalLimit, limited
 from ..knowledge.concept_index import ConceptIndex
 from ..knowledge.retrieval import retrieve_graph_chunks
 
@@ -310,13 +312,14 @@ def _rrf_fuse_weighted(
 
 # ── Tier 1: rag_search (fast — Dense only, no reranker) ────────────
 
+@limited("rag_search")
 async def rag_search(query: str, top_k: int = 5, filter_docs: Optional[set] = None,
                      owner_id: str = "") -> ToolResult:
     """Default retrieval: dense top-10 → top-K, in vector-store order.
 
     Fast path. Handles ~80% of queries. No sparse/graph/Cross-Encoder cost.
     """
-    return rag_search_sync(query, top_k, filter_docs, owner_id=owner_id)
+    return await run_rag_sync(rag_search_sync, query, top_k, filter_docs, owner_id=owner_id)
 
 
 def rag_search_sync(query: str, top_k: int = 5, filter_docs: Optional[set] = None,
@@ -341,6 +344,7 @@ def rag_search_sync(query: str, top_k: int = 5, filter_docs: Optional[set] = Non
 
 # ── Tier 2: rag_fullsearch (Dense + Sparse + Graph + Cross-Encoder) ─
 
+@limited("rag_fullsearch")
 async def rag_fullsearch(query: str, top_k: int = 5, filter_docs: Optional[set] = None,
                          owner_id: str = "") -> ToolResult:
     """Full retrieval: candidates → dedup → Cross-Encoder rerank → top-K.
@@ -348,7 +352,7 @@ async def rag_fullsearch(query: str, top_k: int = 5, filter_docs: Optional[set] 
     Triggered when user feedback indicates the default answer was unsatisfactory.
     Adds 0.5-1s for sparse + graph retrieval.
     """
-    return rag_fullsearch_sync(query, top_k, filter_docs, owner_id=owner_id)
+    return await run_rag_sync(rag_fullsearch_sync, query, top_k, filter_docs, owner_id=owner_id)
 
 
 def rag_fullsearch_sync(query: str, top_k: int = 5, filter_docs: Optional[set] = None,
@@ -1059,36 +1063,27 @@ def _candidates_to_result(
 
 # ── ThreadPoolExecutor for concurrent RAG ─────────────────────────
 
-import os as _os
-from concurrent.futures import ThreadPoolExecutor
-
-_rag_executor: ThreadPoolExecutor | None = None
+_rag_executor: RagPool | None = None
+_executor_lock = Lock()
 
 
-def _get_rag_executor() -> ThreadPoolExecutor:
-    """Lazy-singleton ThreadPoolExecutor for concurrent RAG (opt-in, see below).
-
-    Workers default to min(4, cpu_count). Override with RAG_EXECUTOR_WORKERS.
-
-    NOTE: Not enabled by default for CPU. PyTorch's default intra-op parallelism
-    (multi-core per forward pass) outperforms concurrent single-threaded calls
-    for large models like BGE-Reranker-v2-m3 (568M). ThreadPoolExecutor mode
-    becomes beneficial with:
-      - ONNX Runtime (CE_ONNX=1) — lighter per-inference footprint
-      - GPU inference — true parallelism without memory bandwidth contention
-      - Small embedding models where intra-op overhead exceeds benefit
-
-    To opt in: set RAG_EXECUTOR_MODE=threadpool in .env.
-    """
+def _get_rag_executor() -> RagPool:
+    """One inference at a time by default: PyTorch already uses multiple CPU cores."""
     global _rag_executor
-    if _rag_executor is None:
-        n_workers = int(_os.environ.get("RAG_EXECUTOR_WORKERS", "0"))
-        if n_workers <= 0:
-            cpu = _os.cpu_count() or 2
-            n_workers = min(4, cpu)
-        _rag_executor = ThreadPoolExecutor(max_workers=n_workers)
-        logger.info("RAG ThreadPoolExecutor created with %d workers (inactive by default)", n_workers)
-    return _rag_executor
+    with _executor_lock:
+        if _rag_executor is None:
+            try:
+                workers = max(1, int(os.environ.get("RAG_EXECUTOR_WORKERS", "1")))
+            except ValueError:
+                logger.warning("Invalid RAG_EXECUTOR_WORKERS, using one worker")
+                workers = 1
+            _rag_executor = RagPool(workers)
+        return _rag_executor
+
+
+async def run_rag_sync(func, /, *args, **kwargs):
+    """Move blocking retrieval off the event loop, preserving request context."""
+    return await _get_rag_executor().run(func, *args, **kwargs)
 
 
 async def run_rag_concurrent(
@@ -1109,8 +1104,6 @@ async def run_rag_concurrent(
     if not calls:
         return []
 
-    from functools import partial
-
     # Map name → sync function
     from .rag_retrieval import _rag_skill_search_sync
     _sync_funcs = {
@@ -1119,15 +1112,12 @@ async def run_rag_concurrent(
         "rag_skill": _rag_skill_search_sync,
     }
 
-    loop = asyncio.get_running_loop()
-    executor = _get_rag_executor()
-
     async def _run_one(name: str, args: tuple, kwargs: dict):
         func = _sync_funcs.get(name, rag_search_sync)
         try:
-            # run_in_executor only takes positional args after func, so use
-            # functools.partial to bind kwargs into a zero-arg callable.
-            return await loop.run_in_executor(executor, partial(func, *args, **kwargs))
+            return await run_rag_sync(func, *args, **kwargs)
+        except RetrievalLimit as exc:
+            return exc.result(name, kwargs.get("query", args[0] if args else ""))
         except Exception as e:
             logger.warning("run_rag_concurrent: %s failed: %s", name, e)
             return ToolResult(

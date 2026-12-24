@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EduGuide · 教材检索性能</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#172e41;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1110px,94%);margin:30px auto 50px}
+header,section{background:white;border-radius:14px;padding:26px 32px;margin-bottom:18px;border:1px solid #dde6e9}
+header{background:#102e43;color:white;border:0}
+header p{color:#bfd7e5}h1{font-size:clamp(25px,4vw,36px);margin:9px 0 0}p,h2{margin:6px 0}h2{font-size:20px}
+small,footer,p{color:#52697a;font-size:14px}
+a{color:#006f68;margin-right:15px;text-underline-offset:4px}
+.tag{letter-spacing:2px;font-size:13px;color:#67dec8;font-weight:bold}
+#stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:22px}
+#stats div{border-top:1px solid #3c5668;padding-top:12px;font-size:14px;color:#bfd7e5}
+strong{display:block;font-size:clamp(21px,3vw,30px);color:white}
+.bar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+select{padding:9px;border:1px solid #aabfc7;border-radius:8px;font:inherit;background:#fff;color:inherit}
+.scroll{overflow:auto;margin:10px 0}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:14px}
+th,td{text-align:right;padding:10px;border-bottom:1px solid #e6eded}
+th{font-weight:600;font-size:13px;color:#465f70}
+th:first-child,td:first-child{text-align:left}
+#heat{border-collapse:separate;border-spacing:5px;table-layout:fixed;min-width:505px}
+#heat th,#heat td{border:none;padding:0;text-align:center}
+button{font:inherit;font-weight:600;cursor:pointer;padding:14px 3px;width:100%;color:#143345;border:0;border-radius:6px}
+button[aria-pressed=true],button:hover{box-shadow:inset 0 0 0 2px #142e42}
+#detail{padding:14px 18px 4px;background:#f4f7f8;border-radius:10px;margin-top:18px}
+#detail b{color:#04665f}
+#detail table{font-size:13px}
+footer{padding:6px 4px}#notice{color:#ffcf97}
+@media(max-width:700px){header,section{padding:16px}#stats{grid-template-columns:1fr 1fr}main{margin-top:12px}#detail{padding:10px}}
+</style>
+<main>
+<header>
+<div class="tag">EDUGUIDE　 /　 <span id="version"></span></div>
+<h1>教材向量检索性能</h1>
+<p id="scope"></p>
+<div id="stats"></div>
+<p id="notice"></p>
+</header>
+<section id="overload" hidden>
+<h2>过载时，请求去了哪里？</h2>
+<p id="policy"></p>
+<div class="scroll" id="capacity"></div>
+<p id="recovery"></p>
+<small>成功请求的 P95 不含拒绝和超时。对比前后延迟时，请同时看成功数。拒绝响应和排队超时响应为客户端计时，成功排队时间为服务端计时，单位均为毫秒。</small>
+</section>
+<section id="responsiveness" hidden>
+<h2 id="responseTitle"></h2>
+<p>同一并发合并五种热点比例，数值按旧版 → 新版排列。时间单位为毫秒，分位数仅统计成功请求。</p>
+<div class="scroll" id="byLevel"></div>
+<small>检索工作线程处理模型推理时，事件循环仍可接收健康检查。队列里的检索请求仍需等待。</small>
+</section>
+<section id="comparison" hidden>
+<div class="bar"><h2 id="vers"></h2><select id="level" aria-label="选择对照并发"><option value="0">合并全部并发</option></select></div>
+<p id="summary"></p>
+<div id="diff" class="scroll"></div>
+<p>每组清空缓存后预热一道题，100% 为全部复用预热题的极端负载。热点比例由实验设定。变动按原值计算，耗时下降表示响应更快。</p>
+<a href="comparison.csv">逐组对照数据</a><a href="hotspots.csv">按热点汇总</a>
+</section>
+<section>
+<div class="bar"><h2>并发与热点占比</h2><select id="metric" aria-label="切换矩阵指标"></select></div>
+<p>每组先预热一道题，列标题表示这道题在 60 次查询中的占比。颜色越深，数值越大。选择单元格可查看逐轮结果。</p>
+<div class="scroll"><table id="heat" aria-label="分组性能矩阵"></table></div>
+<div id="detail" aria-live="polite"></div>
+</section>
+<section>
+<h2>检索期间，其他接口要等多久？</h2>
+<p>同一并发下合并五种热点占比。独立客户端每秒发出 3 次健康探测，空闲数据来自负载前后各 15 秒。下表时间单位为毫秒。</p>
+<div id="levels" class="scroll"></div>
+<small>循环延迟为 20 ms 定时器的额外等待时间。长时间阻塞会减少样本数，建议结合健康检查与循环最大延迟阅读。</small>
+</section>
+<section>
+<h2>检索耗时与结果一致性</h2>
+<p id="evidence"></p>
+<p>吞吐按成功数除以各组累计墙钟时间计算。分位数使用成功请求的原始延迟。单组只有 60 次请求，高并发数据反映短批次下的排队情况，不能直接推算持续服务容量。</p>
+<p>文档向量预先建库，运行时仅测查询向量检索。排除模型加载、建库、预热、重排、答案生成和流式输出。压测端和服务端共享一台机器。</p>
+</section>
+<footer><a href="report.md">文字报告</a><a href="levels.csv">按并发汇总</a><a href="matrix.csv">完整矩阵</a><a href="runs.csv">逐轮结果</a><a href="manifest.json">运行配置</a></footer>
+</main>
+<script>
+const d=__RESULT__, t=d.total, el=id=>document.getElementById(id);
+const fmt=(v,n=1)=>v==null?'—':v.toLocaleString('zh-CN',{minimumFractionDigits:n,maximumFractionDigits:n});
+const field=(id,text)=>el(id).textContent=text;
+field('version',d.version);
+field('scope','Qwen3-Embedding-0.6B　·　'+d.device.toUpperCase()+' / '+d.threads+' 线程　·　261 个教材片段　·　25 种组合 × '+d.rounds+' 轮');
+el('stats').innerHTML=[['检索成功 / 请求数',fmt(t.queries-t.failed,0)+' / '+fmt(t.queries,0)],['查询编码次数',fmt(t.encodes,0)],['编码占检索耗时',fmt(t.encode_share_pct,2)+'%'],['带载健康探测失败 / 总数',t.probe_failed+' / '+fmt(t.probe_n,0)]].map(([name,val])=>'<div>'+name+'<strong>'+val+'</strong></div>').join('');
+field('notice','空闲健康检查 P95 为 '+fmt(d.idle.health_p95_ms)+' ms，50 并发时为 '+fmt(d.pooled.at(-1).health_p95_ms)+' ms。');
+const options=[['p95_ms','检索 P95 · ms',1],['success_rps','成功吞吐 · 次/秒',2],['p50_ms','检索 P50 · ms',1],['p99_ms','检索 P99 · ms',1],['health_p95_ms','健康检查 P95 · ms',1],['probe_failed','健康探测失败 · 次',0],['loop_p95_ms','循环延迟 P95 · ms',1],['loop_max_ms','循环最大延迟 · ms',1],['encodes','查询编码 · 次',0],['encode_mean_ms','平均编码耗时 · ms',1],['chroma_mean_ms','平均向量库耗时 · ms',2],['cpu_pct','进程 CPU · 单核 100%',1],['rss_mib','峰值 RSS · MiB',1]];
+const select=el('metric');
+options.forEach(([k,label])=>select.add(new Option(label,k)));
+const shares=[...new Set(d.grid.map(r=>r.hot_pct))];
+let focus=d.grid.findIndex(r=>r.concurrency===10 && r.hot_pct===50);
+function table(headers,rows){
+ return '<table><thead><tr>'+headers.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table>'
+}
+if(d.limits){
+ el('overload').hidden=false;
+ field('policy','1 个检索线程，最多 '+d.limits.queue_size+' 个等待请求，排队上限 '+d.limits.queue_timeout_s+' 秒，执行预算 '+d.limits.execution_timeout_s+' 秒。');
+ el('capacity').innerHTML=table(['并发','成功 / 总计','队满拒绝','排队超时','执行超时','其他错误','成功排队 P95','拒绝响应 P95','超时响应 P95'],d.pooled.map(x=>[x.concurrency,x.success+' / '+x.queries,x.queue_full,x.queue_timeout,x.execution_timeout,x.other_errors,fmt(x.wait_p95_ms),fmt(x.reject_p95_ms),fmt(x.queue_timeout_p95_ms)]));
+ field('recovery','出现检索失败的批次结束后，单独重查首题，成功 '+d.recoveries.filter(x=>!x.error).length+' / '+d.recoveries.length+' 次。复查不计入性能统计。');
+ if(d.recoveries.length){
+   const link=document.createElement('a');
+   link.href='recovery.csv';
+   link.textContent='查看恢复记录';
+   el('recovery').append(link);
+ }
+ [['queue_full','队满拒绝 · 次',0],['queue_timeout','排队超时 · 次',0],['wait_p95_ms','成功排队 P95 · ms',1],['reject_p95_ms','拒绝响应 P95 · ms',1]].forEach(item=>{options.push(item);select.add(new Option(item[1],item[0]))});
+}
+if(d.baseline){
+ const a=d.baseline,level=el('level'),old=a.total;
+ if(d.version==='V2-async'||d.limits){
+   el('responsiveness').hidden=false;
+   field('responseTitle',a.version+' → '+d.version+'　检索期间的服务响应');
+   const pair=(x,y,k,n=1)=>fmt(x[k],n)+' → '+fmt(y[k],n);
+   const failures=x=>x.probe_failed+' / '+x.probe_n;
+   const rows=d.pooled.map((y,i)=>{
+     const x=a.pooled[i];
+     return [y.concurrency,pair(x,y,'health_p95_ms'),pair(x,y,'loop_p95_ms'),pair(x,y,'p95_ms'),pair(x,y,'success_rps',2),failures(x)+' → '+failures(y)];
+   });
+   el('byLevel').innerHTML=table(['并发','健康检查 P95','循环延迟 P95','检索 P95','成功 RPS','探测失败 / 总数'],rows);
+ }
+ el('comparison').hidden=false;
+ field('vers',a.version+' → '+d.version+'　检索性能对照');
+ const mismatch=d.changes.reduce((sum,x)=>sum+x.changed_top5,0);
+ const missing=d.changes.reduce((sum,x)=>sum+x.unpaired,0);
+ field('summary','全部批次合并，吞吐从 '+fmt(old.success_rps,2)+' 变为 '+fmt(t.success_rps,2)+' 次/秒。成功请求编码 '+fmt(old.encodes,0)+' → '+fmt(t.encodes,0)+' 次，Chroma 查询 '+fmt(old.chroma_queries,0)+' → '+fmt(t.chroma_queries,0)+' 次。'+missing+' 次因失败无法配对，其余 '+(t.queries-missing)+' 次中前五个片段顺序变化 '+mismatch+' 次。');
+ d.pooled.forEach(r=>level.add(new Option(r.concurrency+' 并发',String(r.concurrency))));
+ function delta(x,y){
+   if(!x || y==null)return '—';
+   const pct=100*(y/x-1);
+   return (pct>0?'+':'')+fmt(pct)+'%';
+ }
+ function compare(){
+   const c=Number(level.value);
+   const rows=shares.map((s,i)=>{
+     const pair=c?d.changes.find(r=>r.concurrency===c && r.hot_pct===s):null;
+     const [x,y,p,q,e,f]=['success_rps','p95_ms','encodes'].flatMap(k=>pair?[pair['old_'+k],pair['new_'+k]]:[a.by_share[i][k],d.by_share[i][k]]);
+     return [s+'%',fmt(x,2)+' → '+fmt(y,2),delta(x,y),fmt(p)+' → '+fmt(q),delta(p,q),e+' → '+f];
+   });
+   el('diff').innerHTML=table(['热点占比','成功 RPS','吞吐变动','检索 P95 ms','P95 变动','编码次数'],rows);
+ }
+ level.onchange=compare;
+ compare();
+}
+function detail(i){
+ focus=i;
+ const r=d.grid[i],runs=d.runs.filter(x=>x.concurrency===r.concurrency && x.hot_pct===r.hot_pct);
+ el('heat').querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',Number(b.dataset.i)===i));
+ el('detail').innerHTML='<b>'+r.concurrency+' 并发 · '+r.hot_pct+'% 热点</b>　'+r.queries+' 次查询，失败 '+r.failed+' 次<div class="scroll">'+table(['轮次','成功 RPS','检索 P95 ms','健康 P95 ms','探测失败 / 总数','编码次数','平均 CPU 核数'],runs.map(x=>[x.run,fmt(x.success_rps,2),fmt(x.p95_ms),fmt(x.health_p95_ms),x.probe_failed+' / '+x.probe_n,x.encodes,fmt(x.cpu_pct/100,2)]))+'</div>';
+}
+function draw(){
+ const [k,,dec]=options[select.selectedIndex],vals=d.grid.map(x=>x[k]).filter(v=>v!=null),lo=Math.min(...vals),hi=Math.max(...vals);
+ el('heat').innerHTML='<thead><tr><th>并发 ↓</th>'+shares.map(x=>'<th>'+x+'%</th>').join('')+'</tr></thead><tbody>'+d.pooled.map(r=>'<tr><th>'+r.concurrency+'</th>'+d.grid.filter(x=>x.concurrency===r.concurrency).map(x=>{
+ const scale=x[k]==null||hi===lo?0:(x[k]-lo)/(hi-lo),hue=k==='success_rps'?169:28;
+ return '<td><button data-i="'+d.grid.indexOf(x)+'" style="background:hsl('+hue+' 65% '+(97-29*scale)+'%)">'+fmt(x[k],dec)+'</button></td>';
+ }).join('')+'</tr>').join('')+'</tbody>';
+ detail(focus);
+}
+select.onchange=draw;
+el('heat').onclick=e=>{if(e.target.matches('button'))detail(Number(e.target.dataset.i))};
+draw();
+el('levels').innerHTML=table(['并发','成功 RPS','检索 P95','健康 P95','探测失败 / 总数','循环 P95','循环最大','循环样本','平均 CPU 核数'],[d.idle,...d.pooled].map(x=>[x.concurrency||'空闲',x.queries?fmt(x.success_rps,2):'—',fmt(x.p95_ms),fmt(x.health_p95_ms),x.probe_failed+' / '+x.probe_n,fmt(x.loop_p95_ms),fmt(x.loop_max_ms),x.loop_n,fmt(x.cpu_pct/100,2)]));
+field('evidence','每次实际编码平均 '+fmt(t.encode_mean_ms,2)+' ms，Chroma 共执行 '+fmt(t.chroma_queries,0)+' 次查询，平均每次 '+fmt(t.chroma_mean_ms,2)+' ms。编码占比以服务端检索函数累计耗时为分母，不含网络与排队。共覆盖 '+d.unique+' 道题，其中 '+d.unstable+' 道题的前五个片段 ID 顺序发生过变化。');
+</script>
+</html>
